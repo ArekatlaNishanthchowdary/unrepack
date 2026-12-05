@@ -386,8 +386,7 @@ fn setup_step(
                 }
                 // Gone once all of it is on disk, as without Setup's steps.
                 if mode.removes() && f.exists() {
-                    fs::remove_file(f).with_context(|| format!("deleting {}", f.display()))?;
-                    let _ = fs::remove_file(extract::marker(f));
+                    remove_data(f)?;
                 }
             }
         }
@@ -430,6 +429,29 @@ fn extract_tools(job: &Job, sub: &str, dec: &Decoders, tmp: &Path) -> Result<()>
         fs::rename(e.path(), &to).with_context(|| format!("moving {}", e.path().display()))?;
     }
     fs::remove_dir_all(&stage).with_context(|| format!("removing {}", stage.display()))
+}
+
+/// Deletes a data file that is all on disk, and its marker. Right after a
+/// decoder ends, it or an antivirus may still have the file open for a while.
+/// ponytail: waits up to 2 minutes; a rerun finishes the delete after that.
+fn remove_data(f: &Path) -> Result<()> {
+    for _ in 0..120 {
+        match fs::remove_file(f) {
+            Err(e) if e.raw_os_error() == Some(32) => {
+                std::thread::sleep(std::time::Duration::from_secs(1))
+            }
+            r => {
+                r.with_context(|| format!("deleting {}", f.display()))?;
+                let _ = fs::remove_file(extract::marker(f));
+                return Ok(());
+            }
+        }
+    }
+    bail!(
+        "deleting {}: another program still has it open after 2 minutes; close it and run the \
+         same command again, which goes on from here",
+        f.display()
+    )
 }
 
 /// Every file in `dir` and the folders in it.
@@ -1640,8 +1662,7 @@ fn extract_cmd(a: Args) -> Result<()> {
         // Gone once all of it is on disk, which the journal now says; a
         // rerun finishes this if the last one stopped in between.
         if mode.removes() && f.exists() {
-            fs::remove_file(f).with_context(|| format!("deleting {}", f.display()))?;
-            let _ = fs::remove_file(extract::marker(f));
+            remove_data(f)?;
         }
     }
     journal.finish()?;
