@@ -50,7 +50,6 @@ const UNSUPPORTED: &[&str] = &[
     "IS7zipExtract",
     "ISRarExtract",
     "ISPackZIP",
-    "Exec",
     "ShellExec",
     "SaveStringToFile",
     "RenameFile",
@@ -72,7 +71,9 @@ fn text(c: &Call, i: usize) -> Result<&str> {
 
 /// Calls that leave the game files alone, so a recipe can skip them (DODI):
 /// copying the uninstaller's skin into `{app}\Uninstall`, running an
-/// installer under `{src}\Redist`, and the "shut down when done" box.
+/// installer under `{src}\Redist`, and the "shut down when done" box. Also
+/// FitGirl's closing `taskkill /f /im xtool.exe`: unrepack doesn't kill
+/// programs by name all over the system.
 fn cosmetic(c: &Call) -> bool {
     let arg = |i| match c.args.get(i) {
         Some(Val::Str(s)) => s.to_ascii_lowercase(),
@@ -90,6 +91,7 @@ fn cosmetic(c: &Call) -> bool {
                 .is_some_and(|n| !n.contains(['/', ':']) && !n.split('\\').any(|p| p == ".."))
                 || (exe == "{cmd}" && arg(1).starts_with("shutdown "))
         }
+        "ISEXEC" => arg(3) == "taskkill.exe",
         _ => false,
     }
 }
@@ -106,6 +108,8 @@ pub fn steps(calls: &[Call]) -> Result<Vec<Step>> {
     // ISDone numbers components from 1 in the order the script asks
     // IsComponentSelected about them.
     let mut comps: Vec<String> = Vec::new();
+    // Scripts Setup starts without waiting, held for after the next unpack.
+    let mut waiting = Vec::new();
     for c in calls {
         let name = c.name.as_str();
         // FitGirl's "limit RAM" choices, off unless ticked.
@@ -155,6 +159,35 @@ pub fn steps(calls: &[Call]) -> Result<Vec<Step>> {
                     sub,
                     component,
                 });
+                if !tools {
+                    out.append(&mut waiting);
+                }
+            }
+            "EXEC" => {
+                // (file, params, folder, show, wait, result). FitGirl starts a
+                // patch script without waiting (wait 0) that loops until the
+                // next unpack has written the files it patches. Run once that
+                // unpack is done, it does the same, without racing the writer.
+                // ponytail: a script that waits for something a later waited
+                // command makes would hang; and Setup's overlap of patching
+                // with unpacking is lost, which only costs time.
+                let exe = text(c, 0)?;
+                let script = exe.strip_prefix(r"{tmp}\").is_some_and(|r| {
+                    let l = r.to_ascii_lowercase();
+                    (l.ends_with(".bat") || l.ends_with(".cmd"))
+                        && !r.contains(['/', ':'])
+                        && !r.split('\\').any(|p| p.is_empty() || p == "..")
+                });
+                ensure!(
+                    script && matches!(c.args.get(4), Some(Val::Int(0))),
+                    "Setup runs {exe} with Exec, which unrepack can't follow"
+                );
+                waiting.push(Step::Run {
+                    exe: exe.to_string(),
+                    params: text(c, 1)?.to_string(),
+                    dir: text(c, 2)?.to_string(),
+                    makes: String::new(),
+                });
             }
             "ISEXEC" => {
                 // (component, progress, time, file, params, folder, label, show)
@@ -184,7 +217,50 @@ pub fn steps(calls: &[Call]) -> Result<Vec<Step>> {
             _ => {}
         }
     }
+    out.append(&mut waiting);
     Ok(out)
+}
+
+/// The words Setup's commands swap for the repack's folder in its scripts
+/// (FitGirl's `fart.exe -w *.bat fitgirl3-path "{src}"`, run in `{tmp}`), so
+/// that whether a script reads the repack can be looked up. Refused: any
+/// other use of `{src}` by a command, and such a swap before the first
+/// unpack into `{app}`, which runs before the scripts can be looked at.
+pub fn src_placeholders(steps: &[Step]) -> Result<Vec<String>> {
+    let first = steps
+        .iter()
+        .position(|s| matches!(s, Step::Extract { tools: false, .. }))
+        .unwrap_or(steps.len());
+    let mut out = Vec::new();
+    for (i, s) in steps.iter().enumerate() {
+        let Step::Run {
+            exe, params, dir, ..
+        } = s
+        else {
+            continue;
+        };
+        if ![exe, params, dir].iter().any(|x| x.contains("{src}")) {
+            continue;
+        }
+        let word = params
+            .trim_end()
+            .strip_suffix(r#""{src}""#)
+            .filter(|r| r.ends_with(' ') && !r.contains("{src}"))
+            .and_then(|r| r.split_whitespace().last())
+            .filter(|w| !w.starts_with(['-', '/']) && !w.contains(['"', '{', '}', '*', '?']));
+        let in_tmp = dir.is_empty() || (dir.starts_with("{tmp}") && !dir.contains(".."));
+        match word {
+            Some(w) if i >= first && in_tmp && !exe.contains("{src}") => out.push(w.to_string()),
+            _ => bail!("Setup runs {exe} {params} in {dir}, which may read the repack"),
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `text` holds `word`, in any case.
+pub fn mentions(text: &[u8], word: &str) -> bool {
+    let w = word.as_bytes();
+    !w.is_empty() && text.windows(w.len()).any(|t| t.eq_ignore_ascii_case(w))
 }
 
 /// The game file a rebuild step makes, if its label names one: a relative
@@ -413,6 +489,158 @@ mod tests {
         ] {
             assert!(steps(&[bad]).is_err());
         }
+    }
+
+    fn isexec(exe: &str, params: &str, dir: &str) -> Call {
+        call("ISExec", &["", "", "", exe, params, dir, "...", ""])
+    }
+
+    /// Inno's Exec(file, params, folder, show, wait, result).
+    fn exec(exe: &str, wait: Val) -> Call {
+        let mut c = call("EXEC", &[exe, "", r"{app}\Game\Paks\"]);
+        c.args.extend([Val::Int(0), wait, Val::Unknown]);
+        c
+    }
+
+    #[test]
+    fn a_script_started_without_waiting_runs_after_the_next_unpack() {
+        let mut calls = vec![
+            call("SETINISTRING", &["s", "k", "v", r"{tmp}\CLS.ini"]),
+            isexec(
+                "{cmd}",
+                r#"/C "{tmp}\fnr.exe" arc.ini fgrplc -1"#,
+                r"{tmp}\",
+            ),
+            isexec(r"{tmp}\FlushFileCache.exe", "", r"{tmp}\"),
+            extract(r"{src}\fg-04.bin", r"{app}\", ""),
+            call("DELTREE", &[r"{app}\temp-fitgirl\"]),
+            extract(r"{src}\fg-05.bin", r"{tmp}\", "work"),
+        ];
+        for (word, place) in [
+            ("fitgirl-path", "{app}"),
+            ("fitgirl2-path", "{tmp}"),
+            ("fitgirl3-path", "{src}"),
+        ] {
+            for ext in ["txt", "bat"] {
+                let params = format!(r#"-w *.{ext} {word} "{place}""#);
+                calls.push(isexec(r"{tmp}\work\fart.exe", &params, r"{tmp}\work\"));
+            }
+        }
+        calls.extend([
+            call("DELETEFILE", &[r"{tmp}\work\fart.exe"]),
+            exec(r"{tmp}\work\build01.bat", Val::Int(0)),
+            extract(r"{src}\fg-01.bin", r"{app}\", ""),
+            call("DELTREE", &[r"{app}\temp-fitgirl\"]),
+            isexec(r"{tmp}\work\build02.bat", "", r"{app}\Game\Paks\"),
+            extract(r"{src}\fg-02.bin", r"{app}\", ""),
+            call("DELTREE", &[r"{app}\temp-fitgirl\"]),
+            extract(r"{src}\fg-03.bin", r"{app}\", ""),
+            call("DELTREE", &[r"{app}\temp-fitgirl\"]),
+            isexec(
+                "{cmd}",
+                r#"/C "{tmp}\x5n.exe" -s-2g -f . new.x5n .&&del new.x5n"#,
+                r"{app}\",
+            ),
+            isexec("taskkill.exe", " /f /im xtool.exe", "{app}"),
+            call("Exec2", &["{uninstallexe}", "/VERYSILENT", ""]),
+        ]);
+        let s = steps(&calls).unwrap();
+        let names: Vec<&str> = s
+            .iter()
+            .map(|s| match s {
+                Step::Ini { .. } => "ini",
+                Step::Extract { data, .. } => data,
+                Step::Run { exe, .. } => exe.rsplit('\\').next().unwrap(),
+                Step::DelTree(_) => "deltree",
+                Step::DeleteFile(_) => "delete",
+            })
+            .collect();
+        let fart = ["fart.exe"; 6];
+        let want = [
+            &[
+                "ini",
+                "{cmd}",
+                "FlushFileCache.exe",
+                "fg-04.bin",
+                "deltree",
+                "fg-05.bin",
+            ][..],
+            &fart,
+            &[
+                "delete",
+                "fg-01.bin",
+                "build01.bat",
+                "deltree",
+                "build02.bat",
+                "fg-02.bin",
+                "deltree",
+                "fg-03.bin",
+                "deltree",
+                "{cmd}",
+            ],
+        ]
+        .concat();
+        assert_eq!(names, want);
+        assert_eq!(
+            s[14],
+            Step::Run {
+                exe: r"{tmp}\work\build01.bat".into(),
+                params: String::new(),
+                dir: r"{app}\Game\Paks\".into(),
+                makes: String::new(),
+            }
+        );
+        assert_eq!(src_placeholders(&s).unwrap(), ["fitgirl3-path"; 2]);
+        // No unpack into {app} after it: it runs at the end.
+        let s = steps(&[exec(r"{tmp}\b.cmd", Val::Int(0))]).unwrap();
+        assert!(matches!(&s[..], [Step::Run { exe, .. }] if exe == r"{tmp}\b.cmd"));
+        for bad in [
+            exec(r"{tmp}\work\b.bat", Val::Int(1)),
+            exec(r"{tmp}\work\b.bat", Val::Unknown),
+            exec(r"{app}\b.bat", Val::Int(0)),
+            exec(r"{tmp}\b.exe", Val::Int(0)),
+            exec(r"{tmp}\..\b.bat", Val::Int(0)),
+            call("EXEC", &[r"{tmp}\b.bat", "", ""]),
+        ] {
+            assert!(steps(&[bad]).is_err());
+        }
+    }
+
+    #[test]
+    fn a_command_that_may_read_the_repack_is_told_apart() {
+        let app = || Step::Extract {
+            data: "a.bin".into(),
+            tools: false,
+            sub: String::new(),
+            component: None,
+        };
+        let run = |exe: &str, params: &str, dir: &str| Step::Run {
+            exe: exe.into(),
+            params: params.into(),
+            dir: dir.into(),
+            makes: String::new(),
+        };
+        let fart = |params: &str, dir: &str| run(r"{tmp}\fart.exe", params, dir);
+        let ok = || fart(r#"-w *.bat fitgirl3-path "{src}""#, r"{tmp}\work\");
+        assert_eq!(src_placeholders(&[app(), ok()]).unwrap(), ["fitgirl3-path"]);
+        assert_eq!(
+            src_placeholders(&[fart(r#"x "{app}""#, r"{app}\"), app()]).unwrap(),
+            Vec::<String>::new()
+        );
+        for bad in [
+            // Before the first unpack into {app}.
+            vec![ok(), app()],
+            vec![app(), run(r"{src}\x.exe", "", r"{tmp}\")],
+            vec![app(), run("{cmd}", "", r"{src}\")],
+            vec![app(), run("{cmd}", r#"/C copy "{src}\x" ."#, r"{tmp}\")],
+            vec![app(), fart(r#"-w *.bat "{src}""#, r"{tmp}\")],
+            vec![app(), fart(r#"-w *.bat w "{src}""#, r"{app}\")],
+            vec![app(), fart(r#"-w *.bat {src} "{src}""#, r"{tmp}\")],
+        ] {
+            assert!(src_placeholders(&bad).is_err(), "{bad:?}");
+        }
+        assert!(mentions(b"set p=FitGirl3-Path\r\n", "fitgirl3-path"));
+        assert!(!mentions(b"set p=fitgirl2-path", "fitgirl3-path"));
     }
 
     #[test]

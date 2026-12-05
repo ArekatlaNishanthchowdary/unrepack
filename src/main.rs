@@ -368,18 +368,27 @@ fn setup_step(
         recipe::Step::Extract { data, .. } => {
             if let Some(i) = jobs.iter().position(|(f, _)| named(f, data)) {
                 let (f, arc) = &jobs[i];
-                note!("extracting {}", f.display());
-                extract::run(
-                    &Job {
-                        data: f,
-                        archive: arc,
-                    },
-                    dec,
-                    &pl.app,
-                    Mode::Keep,
-                    journal.map(|j| (j, i)),
-                    p,
-                )?;
+                let mode = journal.as_deref().map_or(Mode::Keep, |j| j.header.mode);
+                // A rerun after it was done may find it deleted already.
+                if !journal.as_deref().is_some_and(|j| j.complete(i)) {
+                    note!("extracting {}", f.display());
+                    extract::run(
+                        &Job {
+                            data: f,
+                            archive: arc,
+                        },
+                        dec,
+                        &pl.app,
+                        mode,
+                        journal.map(|j| (j, i)),
+                        p,
+                    )?;
+                }
+                // Gone once all of it is on disk, as without Setup's steps.
+                if mode.removes() && f.exists() {
+                    fs::remove_file(f).with_context(|| format!("deleting {}", f.display()))?;
+                    let _ = fs::remove_file(extract::marker(f));
+                }
             }
         }
         recipe::Step::Run {
@@ -421,6 +430,27 @@ fn extract_tools(job: &Job, sub: &str, dec: &Decoders, tmp: &Path) -> Result<()>
         fs::rename(e.path(), &to).with_context(|| format!("moving {}", e.path().display()))?;
     }
     fs::remove_dir_all(&stage).with_context(|| format!("removing {}", stage.display()))
+}
+
+/// Every file in `dir` and the folders in it.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for p in fs::read_dir(&d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+        {
+            if p.is_dir() {
+                todo.push(p);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
 }
 
 /// A folder of decoders read out of Setup.exe, removed when the run ends.
@@ -971,10 +1001,17 @@ fn extract_cmd(a: Args) -> Result<()> {
             .to_string_lossy()
             .to_lowercase()
     };
+    // A Setup.exe next to a ZIP is some other download's: neither its steps
+    // nor its decoders apply.
+    let zips = zip::sniff(files.iter().find(|f| f.exists()).unwrap_or(&files[0]));
+    let steps = if zips { None } else { recipe_for(&src_dir)? };
     // The stopped run got as far as deleting every data file: only the
-    // journal is left to go.
+    // journal is left to go. With Setup's steps, commands may still be due
+    // after that; the steps below skip what is done.
     if let Some(j) = prior.take() {
-        if j.header.mode.removes() && (0..files.len()).all(|i| j.complete(i) && !files[i].exists())
+        if steps.is_none()
+            && j.header.mode.removes()
+            && (0..files.len()).all(|i| j.complete(i) && !files[i].exists())
         {
             j.finish()?;
             let _ = fs::remove_dir(a.work.clone().unwrap_or_else(|| out.join(".unrepack-work")));
@@ -983,10 +1020,6 @@ fn extract_cmd(a: Args) -> Result<()> {
         }
         prior = Some(j);
     }
-    // A Setup.exe next to a ZIP is some other download's: neither its steps
-    // nor its decoders apply.
-    let zips = zip::sniff(files.iter().find(|f| f.exists()).unwrap_or(&files[0]));
-    let steps = if zips { None } else { recipe_for(&src_dir)? };
     // Archives Setup unpacks into its temp folder for later steps: (file,
     // the folder in it that's wanted, index).
     let mut tools = Vec::new();
@@ -1177,8 +1210,8 @@ fn extract_cmd(a: Args) -> Result<()> {
     }
 
     // A command of Setup's that was cut off may have left anything behind,
-    // and nothing says running it twice is safe. The repack is kept on this
-    // path, so starting over only costs time.
+    // and nothing says running it twice is safe. Starting over costs time,
+    // and a fresh download of the data files already freed or deleted.
     if let (Some(j), Some(steps)) = (&prior, &steps)
         && let Some(i) = j.interrupted_step()
     {
@@ -1186,9 +1219,29 @@ fn extract_cmd(a: Args) -> Result<()> {
             Some(recipe::Step::Run { exe, .. }) => exe.as_str(),
             _ => "a command",
         };
+        let gone: Vec<String> = jobs
+            .iter()
+            .map(|(f, _)| f)
+            .filter(|f| !f.exists() || extract::marker(f).exists())
+            .map(|f| {
+                f.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let repack = if gone.is_empty() {
+            "the repack is unchanged.".to_string()
+        } else {
+            format!(
+                "these data files are already freed or deleted, so download them again first: {}. \
+                 The other data files are fine.",
+                gone.join(", ")
+            )
+        };
         bail!(
             "the extraction stopped while Setup's step {what} was running, which can't be known to \
-             be safe to run twice. Extract into an empty folder again; the repack is unchanged."
+             be safe to run twice. Extract into an empty folder again; {repack}"
         );
     }
     // Everything refusable is refused here, before anything changes.
@@ -1265,13 +1318,17 @@ fn extract_cmd(a: Args) -> Result<()> {
         );
         mode = Mode::Keep;
     }
-    // ponytail: FitGirl's rebuild scripts get {src} patched in and may read
-    // the repack; allow these once it's known they don't.
-    ensure!(
-        steps.is_none() || !mode.removes(),
-        "this repack's Setup.exe runs commands after unpacking that may read the repack, so it \
-         has to be kept: drop --free-as-read, --free-per-block and --delete-each"
-    );
+    // A command of Setup's that reads the repack needs it kept. The scripts
+    // that get its folder swapped in are looked at once they are unpacked.
+    const KEEP: &str = "so the repack has to be kept: drop --free-as-read, --free-per-block \
+                        and --delete-each";
+    let src_words = match &steps {
+        Some(s) if mode.removes() => match recipe::src_placeholders(s) {
+            Ok(w) => w,
+            Err(e) => bail!("{e}, {KEEP}"),
+        },
+        _ => Vec::new(),
+    };
     if let Some(j) = &prior {
         ensure!(
             j.header.mode == mode,
@@ -1323,15 +1380,25 @@ fn extract_cmd(a: Args) -> Result<()> {
             Mode::Keep => "",
         }
     );
-    if mode == Mode::Keep && steps.is_none() && prior.is_none() {
+    if mode == Mode::Keep
+        && prior.is_none()
+        && steps
+            .as_ref()
+            .is_none_or(|s| recipe::src_placeholders(s).is_ok())
+    {
         let with_free = space_needed(&rest, Mode::FreeAsRead);
         if same_volume && with_free < need {
             say!("with --free-as-read it would need {}", human(with_free));
         }
     }
     say!(
-        "decoders keep temp files in {}; that space is not counted.",
-        dec.work.display()
+        "decoders keep temp files in {}{}; that space is not counted.",
+        dec.work.display(),
+        if steps.is_some() {
+            ", and Setup's commands theirs"
+        } else {
+            ""
+        }
     );
     let fits = free >= need;
     if a.check {
@@ -1380,6 +1447,30 @@ fn extract_cmd(a: Args) -> Result<()> {
         for s in early {
             setup_step(s, pl, &tools, &[], &dec, None, &mut Progress::new(0))
                 .inspect_err(|_| carved.iter().for_each(Carved::keep))?;
+        }
+        // Where Setup swaps the repack's folder into its scripts, a script
+        // that has the word reads the repack later on.
+        // ponytail: only the folders the swaps run in, as they are now; a
+        // file a later step puts there isn't looked at.
+        for s in steps.iter().filter(|_| !src_words.is_empty()) {
+            if let recipe::Step::Run { params, dir, .. } = s
+                && params.contains("{src}")
+            {
+                let d = match dir.as_str() {
+                    "" => pl.tmp.clone(),
+                    d => PathBuf::from(pl.expand(d)?),
+                };
+                for f in files_under(&d) {
+                    let text = fs::read(&f).with_context(|| format!("reading {}", f.display()))?;
+                    if let Some(w) = src_words.iter().find(|w| recipe::mentions(&text, w)) {
+                        bail!(
+                            "Setup puts the repack's folder into {} (for {w}), {KEEP}. Nothing \
+                             was changed",
+                            f.display()
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1468,8 +1559,29 @@ fn extract_cmd(a: Args) -> Result<()> {
         }
         // An unpack the stopped run was in goes on from its last block on
         // disk; a command it was running was refused above.
+        // A rerun has a new temp folder, so finished steps that only changed
+        // the old one (FitGirl's word swaps in its scripts) are done again.
+        // ponytail: a command run in {tmp} is taken to change only {tmp}.
+        let in_tmp = |d: &str| {
+            d.is_empty()
+                || pl
+                    .expand(d)
+                    .is_ok_and(|d| !d.contains("..") && Path::new(&d).starts_with(&pl.tmp))
+        };
         for (i, s) in steps.iter().enumerate().skip(first) {
-            if matches!(s, recipe::Step::Extract { tools: true, .. }) || i < journal.steps_done() {
+            if matches!(s, recipe::Step::Extract { tools: true, .. }) {
+                continue;
+            }
+            if i < journal.steps_done() {
+                let redo = match s {
+                    recipe::Step::Run { dir, .. } => in_tmp(dir),
+                    recipe::Step::DelTree(d) | recipe::Step::DeleteFile(d) => in_tmp(d),
+                    _ => false,
+                };
+                if redo {
+                    setup_step(s, pl, &tools, &jobs, &dec, None, &mut p)
+                        .inspect_err(|_| carved.iter().for_each(Carved::keep))?;
+                }
                 continue;
             }
             if matches!(s, recipe::Step::Run { .. }) {
