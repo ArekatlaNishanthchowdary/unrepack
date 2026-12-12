@@ -1377,7 +1377,8 @@ fn extract_cmd(a: Args) -> Result<()> {
         })
         .collect();
     if let Some(j) = &prior {
-        let n: usize = jobs.iter().map(|(_, a)| a.blocks.len()).sum();
+        // From the journal: a data file already deleted has no blocks in `jobs`.
+        let n: usize = j.header.data.iter().map(|d| d.blocks).sum();
         let done: usize = (0..jobs.len()).map(|i| j.blocks_done(i)).sum();
         say!(
             "continuing the extraction that stopped in {}: {done} of {n} block(s) are done",

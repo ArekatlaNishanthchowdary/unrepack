@@ -756,7 +756,7 @@ fn zips_resume_after_a_crash_at_every_step_in_every_mode() {
             ok(&o);
             let said = String::from_utf8_lossy(&o.stdout);
             assert!(
-                said.contains("continuing the extraction"),
+                said.contains(&format!(" of {} block(s) are done", files.len())),
                 "{mode} {crash}: {said}"
             );
             assert_extracted(&out, &files);
