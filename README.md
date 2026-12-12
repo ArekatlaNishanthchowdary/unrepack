@@ -52,6 +52,8 @@ Get `unrepack-<version>-windows-x64.zip` from [the latest release](https://githu
 
 Run `unrepack-gui.exe` as administrator; the repacks' decoders don't work without it. Pick the repack folder and where to install. If the repack offers languages or extras (movies, artwork, soundtracks), tick the ones you want, as in the installer: English starts ticked and the other languages don't. The decoders are read out of the repack's `Setup.exe`, so their folder can stay empty. Then choose what happens to the repack and press **Check space** or **Unpack**. The app runs `unrepack.exe` next to it and shows its progress and log, so it does exactly what the command line does, with the same checks. It asks before any mode that deletes or frees the repack, and before stopping a run that would lose it.
 
+When the game is unpacked, **Open install folder** opens it. If the repack's `Setup.exe` says where the game's .exe is, **Show the game's .exe** selects it in Explorer and **Create desktop shortcut** makes a shortcut to it, named as Setup names it; an existing shortcut of that name that points elsewhere is left alone and the new one is "Name (2)". Without that, the largest .exe that is not an installer or helper is offered, and the buttons say it is a guess. The app has no button to start the game: it often runs as administrator, and the game would too.
+
 Keep `unrepack-gui.exe`, `unrepack.exe` and `unrepack-clshost.exe` in the same folder.
 
 ### Updates
@@ -81,9 +83,22 @@ unrepack extract "Game [DODI Repack]" -o "D:\Games\Game" --free-as-read   # free
 unrepack list "Game [DODI Repack]\data1.doi"                                # what's inside
 unrepack parts "Game [DODI Repack]"                                         # which data files are languages or extras
 unrepack decoders "Game [DODI Repack]\Setup.exe" -o <folder>               # copy the decoders out
+unrepack check "D:\Games\Game"                                             # check a finished FitGirl game against its MD5 list
 ```
 
 The input can be a repack folder (every FreeArc data file in it is used) or one or more data files.
+
+When it finishes, unrepack says where the game's .exe is, as one line on stdout: `game: <path>` when `Setup.exe` declares a shortcut to an .exe in the game folder (the desktop one first, then the Start menu one; uninstallers, redistributables and shortcuts that take a setting Setup only knows at install time are left out), or `game (a guess): <path>`, up to three, when it declares none. The path is followed by tab, parameters, tab, working folder and tab, the shortcut's name when Setup gives them. Nothing is started.
+
+### Check the finished game
+
+A FitGirl repack puts an MD5 list of the game's files in `_Redist\fitgirl.md5`, and some games one more per language beside it. After a run that followed Setup's steps, unrepack checks the game against the lists Setup put there, as the last thing it does, after the `done:` line:
+
+```bash
+unrepack check "D:\Games\Game"
+```
+
+does the same later, on any game folder with a list in `_Redist`; it only reads, and takes minutes for a big game (about 650 MB/s on one disk, so around 4 minutes for 150 GB). It says `all N files match the repack's MD5 list`, or names each file that doesn't, `damaged: <path>` or `missing: <path>` (the first 20, then "and K more"), and exits with an error. A file it can't read counts as damaged and the rest are still checked. After an extraction that error says the game was unpacked but may not work. A list that names a path outside the game folder is refused. A repack without a list (DODI, ZIPs) isn't checked.
 
 ### Languages and extras
 
@@ -187,7 +202,7 @@ Tested on real repacks. Every file's CRC-32 matched the one stored in the archiv
 | Forza Horizon 6 (DODI), 4 data files, English | `srep+lolz`, `xtool+srep+lolz` | 15,176 files, 152.9 GB, about 19 min |
 | Phantom Blade Zero (FitGirl), 5 data files, freed as read | `xt3ue5+xt3d9a+srep+magic2`, `xt3ue4+xt3d9a+srep+lzma2`, `dispack070+delta+srep+rzs`, then Setup's patch steps | 283 files, 152.3 GB, about 2 h 45 min with the check pass |
 
-Freeing the repack while reading it gave the same files as keeping it. Against FitGirl's MD5 list, 4,210 of 14,011 files of the first FitGirl repack match byte for byte: the rest are images and audio its installer encrypts after unpacking, plus one movie inside `Setup.exe`. That run was before unrepack followed Setup's steps. Every repack installed by following Setup's steps matches FitGirl's MD5 list in every file: Cyberpunk 2077's 5,113, CONTROL's 267, Black Flag's 373 and Phantom Blade Zero's 283. Phantom Blade Zero's 120.4 GB repack was freed as it was read, so the install needed 32 GB free instead of 152 GB. CONTROL needed an administrator window (`srep` and `magic2`), skipping a voice pack the download had damaged, and enough memory: Windows came within 1.1 GB of its limit.
+Freeing the repack while reading it gave the same files as keeping it. Against FitGirl's MD5 list, 4,210 of 14,011 files of the first FitGirl repack match byte for byte: the rest are images and audio its installer encrypts after unpacking, plus one movie inside `Setup.exe`. That run was before unrepack followed Setup's steps. Every repack installed by following Setup's steps matches FitGirl's MD5 list in every file: Cyberpunk 2077's 5,113, CONTROL's 267, Black Flag's 373 and Phantom Blade Zero's 283 (checked by hand; `unrepack check` itself has only been run on generated folders and on Phantom Blade Zero's list, not on a finished real game). Phantom Blade Zero's 120.4 GB repack was freed as it was read, so the install needed 32 GB free instead of 152 GB. CONTROL needed an administrator window (`srep` and `magic2`), skipping a voice pack the download had damaged, and enough memory: Windows came within 1.1 GB of its limit.
 
 `tor` inside `4x4` has decoded a real repack (Black Flag). No repack using `lzma` has been tried yet. Archives made by FreeArc 0.67's own `Arc.exe` from 137 MB of game files, programs and text extract with every CRC matching. That covers `tor:1` to `tor:11`, `lzma` fast, normal and max, and `4x4` around both, including frames 4x4 stored because they didn't compress. FreeArc's `-m1` to `-m9` presets also use `rep`, `exe`, `grzip` or `ppmd`, so archives made with them are still refused.
 

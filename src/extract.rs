@@ -1011,7 +1011,7 @@ impl Progress {
             start: Instant::now(),
         }
     }
-    fn add(&mut self, n: u64, what: &str) {
+    pub fn add(&mut self, n: u64, what: &str) {
         self.done += n;
         let lead = self
             .done

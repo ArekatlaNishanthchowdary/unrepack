@@ -1134,3 +1134,104 @@ fn six_files() -> Vec<File> {
         })
         .collect()
 }
+
+/// `unrepack check` on a game folder with a FitGirl-style list: two files of
+/// one name apart, one damaged, one missing, and more than 20 missing.
+#[test]
+fn check_names_each_bad_file_and_exits_with_an_error() {
+    let t = tempfile::tempdir().unwrap();
+    let g = t.path();
+    fs::create_dir_all(g.join("_Redist")).unwrap();
+    fs::create_dir_all(g.join("steam")).unwrap();
+    fs::create_dir_all(g.join("platform/steam")).unwrap();
+    fs::write(g.join("steam/PBZ.exe"), b"abc").unwrap();
+    fs::write(g.join("platform/steam/PBZ.exe"), b"abd").unwrap();
+    let abc = "900150983cd24fb0d6963f7d28e17f72";
+    let mut list = format!(
+        "; comment\r\n{abc} *..\\steam\\PBZ.exe\r\n{abc} *..\\platform\\steam\\PBZ.exe\r\n"
+    );
+    let o = unrepack(&["check".as_ref(), g.as_os_str()]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("error: no MD5 list in"));
+    fs::write(g.join("_Redist/fitgirl.md5"), &list).unwrap();
+    let o = unrepack(&["check".as_ref(), g.as_os_str()]);
+    let (s, e) = (
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr),
+    );
+    assert!(!o.status.success());
+    assert_eq!(s.trim(), "damaged: platform\\steam\\PBZ.exe", "{s}");
+    assert!(
+        e.contains("error: 1 of 2 files don't match the repack's MD5 list"),
+        "{e}"
+    );
+    fs::write(g.join("platform/steam/PBZ.exe"), b"abc").unwrap();
+    let o = unrepack(&["check".as_ref(), g.as_os_str()]);
+    ok(&o);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        "all 2 files match the repack's MD5 list"
+    );
+    for i in 0..22 {
+        list += &format!("{abc} *..\\gone{i}.bin\r\n");
+    }
+    fs::write(g.join("_Redist/fitgirl.md5"), &list).unwrap();
+    let o = unrepack(&["check".as_ref(), g.as_os_str()]);
+    let s = String::from_utf8_lossy(&o.stdout);
+    assert!(!o.status.success());
+    assert_eq!(s.matches("missing: gone").count(), 20, "{s}");
+    assert!(s.trim_end().ends_with("and 2 more"), "{s}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("error: 22 of 24 files don't match"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // A path out of the game folder is refused, naming the line.
+    fs::write(
+        g.join("_Redist/fitgirl.md5"),
+        format!("{abc} *..\\..\\x\r\n"),
+    )
+    .unwrap();
+    let o = unrepack(&["check".as_ref(), g.as_os_str()]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("line 1"));
+}
+
+/// Without a Setup.exe saying where the game is, the largest .exe is offered
+/// as a guess.
+#[test]
+fn an_extraction_without_setup_guesses_the_exe() {
+    let t = tempfile::tempdir().unwrap();
+    let arc = t.path().join("data1.doi");
+    write_archive(
+        &arc,
+        "storing",
+        &[
+            File {
+                dir: "game",
+                name: "Game.exe",
+                data: vec![1; 5000],
+            },
+            File {
+                dir: "game",
+                name: "unins000.exe",
+                data: vec![1; 9000],
+            },
+        ],
+        false,
+    );
+    let out = t.path().join("out");
+    let o = unrepack(&[
+        "extract".as_ref(),
+        arc.as_os_str(),
+        "-o".as_ref(),
+        out.as_os_str(),
+        "--yes".as_ref(),
+    ]);
+    ok(&o);
+    let s = String::from_utf8_lossy(&o.stdout);
+    let last = s.lines().last().unwrap();
+    assert!(
+        last.starts_with("game (a guess): ") && last.ends_with("Game.exe"),
+        "{s}"
+    );
+}

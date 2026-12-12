@@ -196,7 +196,7 @@ fn wstr(b: &[u8], i: usize) -> Option<(String, usize)> {
 
 /// A file name, or a path of them under the folder (`_Redist\builder.exe`):
 /// nothing that could leave it.
-fn safe_name(n: &str) -> bool {
+pub fn safe_name(n: &str) -> bool {
     n.split('\\').all(|n| {
         !n.is_empty()
             && n != "."
@@ -281,6 +281,72 @@ pub fn script(setup: &Path) -> Result<Option<Vec<u8>>> {
             let n = u32le(&h0, i - 4) as usize;
             h0.get(i..i + n).map(<[u8]>::to_vec)
         }))
+}
+
+/// A shortcut Setup's [Icons] makes to a file under `{app}`, as declared:
+/// `name` and `target` keep Inno's constants (`{commondesktop}\Game`,
+/// `{app}\bin\game.exe`).
+#[derive(Debug, PartialEq)]
+pub struct Icon {
+    pub name: String,
+    pub target: String,
+    pub params: String,
+    pub dir: String,
+}
+
+/// The icon entries aimed at `{app}\...`. An entry is 13 strings (name,
+/// target, parameters, working dir, icon file, comment, components, tasks,
+/// languages, check, after, before, AppUserModelID), 20 bytes of version
+/// data, then icon index, show command (i32 each) and close-on-exit (1
+/// byte), as in innoextract's icon.cpp. ponytail: found like the files, by
+/// searching for the target string, then checked by walking the entry; the
+/// name is the string that ends just before the target.
+fn setup_icons(h0: &[u8]) -> Vec<Icon> {
+    let pat: Vec<u8> = "{app}\\"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut out = Vec::new();
+    for at in (4..h0.len().saturating_sub(pat.len())).filter(|&i| h0[i..].starts_with(&pat)) {
+        let icon = (|| {
+            let (target, mut j) = wstr(h0, at - 4)?;
+            let mut s = Vec::new();
+            for _ in 0..11 {
+                let (x, next) = wstr(h0, j)?;
+                s.push(x);
+                j = next;
+            }
+            let f = h0.get(j + 20..j + 29)?;
+            let show = i32::from_le_bytes(f[4..8].try_into().ok()?);
+            if !(0..=11).contains(&show) || f[8] > 2 {
+                return None;
+            }
+            let name = (0..=1024)
+                .step_by(2)
+                .filter_map(|n| wstr(h0, (at - 4).checked_sub(4 + n)?))
+                .find(|(_, next)| *next == at - 4)?
+                .0;
+            name.starts_with('{').then(|| Icon {
+                name,
+                target,
+                params: s[0].clone(),
+                dir: s[1].clone(),
+            })
+        })();
+        out.extend(icon);
+    }
+    out
+}
+
+/// What Setup's [Icons] declare for the game folder. Errors for a setup
+/// that isn't Inno 5.5; an extraction doesn't fail on that.
+pub fn icons(setup: &Path) -> Result<Vec<Icon>> {
+    let data = fs::read(setup).with_context(|| format!("reading {}", setup.display()))?;
+    let Some(id) = data.windows(ID.len()).rposition(|w| w == ID) else {
+        bail!("not an Inno Setup 5.5 installer");
+    };
+    let mut p = id + 64;
+    Ok(setup_icons(&header_block(&data, &mut p)?))
 }
 
 /// Writes the files the installer would put in `{tmp}` (its decoders among
@@ -516,5 +582,67 @@ mod tests {
             setup_files(&h0, 3, "{tmp}", &|_| true),
             [("cls.ini".to_string(), 1), ("arc.ini".to_string(), 0)]
         );
+    }
+
+    #[test]
+    fn finds_icon_entries() {
+        let w = |s: &str| {
+            let u: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            [(u.len() as u32).to_le_bytes().to_vec(), u].concat()
+        };
+        let icon = |name: &str, target: &str, params: &str, dir: &str, show: i32| {
+            let mut e = w(name);
+            e.extend(w(target));
+            e.extend(w(params));
+            e.extend(w(dir));
+            for _ in 0..9 {
+                e.extend(w(""));
+            }
+            e.extend([0u8; 20]);
+            e.extend(0i32.to_le_bytes());
+            e.extend(show.to_le_bytes());
+            e.extend([0u8; 3]);
+            e
+        };
+        let h0 = [
+            w("filler"),
+            icon("{group}\\Game", "{app}\\bin\\g.exe", "-w", "{app}\\bin", 1),
+            icon("{commondesktop}\\Game", "{app}\\bin\\g.exe", "", "", 1),
+            icon("{group}\\Uninstall", "{uninstallexe}", "", "", 1),
+            icon("{group}\\Odd", "{app}\\x.exe", "", "", 99),
+            icon("plain", "{app}\\y.exe", "", "", 1),
+            icon("{group}\\Empty", "{app}\\z.exe", "", "", 1),
+        ]
+        .concat();
+        let got = setup_icons(&h0);
+        let names: Vec<_> = got.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["{group}\\Game", "{commondesktop}\\Game", "{group}\\Empty"]
+        );
+        assert_eq!(got[0].target, "{app}\\bin\\g.exe");
+        assert_eq!(
+            (got[0].params.as_str(), got[0].dir.as_str()),
+            ("-w", "{app}\\bin")
+        );
+        // Cut anywhere: nothing found or less, never a panic.
+        for n in 0..h0.len() {
+            let _ = setup_icons(&h0[..n]);
+        }
+        assert!(setup_icons(&[]).is_empty());
+    }
+
+    /// Needs a real Setup.exe: UNREPACK_TEST_SETUP=<path> prints its icons
+    /// and the files it puts in {app}, written to UNREPACK_TEST_OUT if set.
+    #[test]
+    #[ignore]
+    fn real_setup_icons() {
+        let setup = std::env::var("UNREPACK_TEST_SETUP").unwrap();
+        for i in icons(Path::new(&setup)).unwrap() {
+            println!("icon: {i:?}");
+        }
+        let out = std::env::var_os("UNREPACK_TEST_OUT");
+        let names = carve_app(Path::new(&setup), out.as_deref().map(Path::new), &|_| true).unwrap();
+        println!("{} app files: {names:?}", names.len());
     }
 }

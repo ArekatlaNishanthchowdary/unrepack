@@ -107,6 +107,115 @@ fn freeing_after(low: bool, line: &str) -> bool {
     line.starts_with("space is low: freeing ") || (low && !next)
 }
 
+/// The game's .exe, as the CLI's `game:` line says it.
+#[derive(Debug, PartialEq)]
+struct GameExe {
+    path: PathBuf,
+    params: String,
+    dir: String,
+    name: String,
+    /// Setup didn't declare it: the CLI picked the largest .exe.
+    guess: bool,
+}
+
+/// `game: <path>[TAB<parameters>TAB<working folder>TAB<icon name>]`, or
+/// `game (a guess): <path>`.
+fn parse_game(line: &str) -> Option<GameExe> {
+    let (guess, rest) = match line.strip_prefix("game: ") {
+        Some(r) => (false, r),
+        None => (true, line.strip_prefix("game (a guess): ")?),
+    };
+    let mut f = rest.splitn(4, '\t');
+    let path = PathBuf::from(f.next().filter(|p| !p.is_empty())?);
+    let mut next = || f.next().unwrap_or("").to_string();
+    Some(GameExe {
+        path,
+        params: next(),
+        dir: next(),
+        name: next(),
+        guess,
+    })
+}
+
+/// A shortcut's file name from `name`: no characters Windows forbids in file
+/// names, no dots or spaces at the ends.
+fn shortcut_name(name: &str, fallback: &str) -> String {
+    let clean = |s: &str| {
+        s.replace(|c: char| c.is_control() || "<>:\"/\\|?*".contains(c), "")
+            .trim_matches([' ', '.'])
+            .to_string()
+    };
+    [name, fallback]
+        .iter()
+        .map(|s| clean(s))
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| "Game".into())
+}
+
+/// Makes the shortcut to `g` in `folder` (the user's Desktop when None) and
+/// returns what to tell the user. The values go to PowerShell in environment
+/// variables, so no quoting of them is needed; the script has none of them in
+/// it. A shortcut of that name that points elsewhere is left alone: the new
+/// one is "Name (2)". ponytail: waits for PowerShell on the UI thread, like
+/// the Defender prompt.
+fn create_shortcut(folder: Option<&Path>, g: &GameExe) -> Result<String, String> {
+    const SCRIPT: &str = "$ErrorActionPreference='Stop'; \
+        [Console]::OutputEncoding=[Text.Encoding]::UTF8; \
+        $d=$env:UNREPACK_FOLDER; if(-not $d){$d=[Environment]::GetFolderPath('Desktop')}; \
+        $w=New-Object -ComObject WScript.Shell; $n=$env:UNREPACK_NAME; \
+        $p=Join-Path $d ($n+'.lnk'); $i=2; \
+        while(Test-Path -LiteralPath $p){ $o=$w.CreateShortcut($p); \
+        if($o.TargetPath -eq $env:UNREPACK_TARGET -and $o.Arguments -eq $env:UNREPACK_ARGS){ \
+        Write-Output ('has '+$p); exit 0 }; $p=Join-Path $d ($n+' ('+$i+').lnk'); $i++ }; \
+        $s=$w.CreateShortcut($p); $s.TargetPath=$env:UNREPACK_TARGET; \
+        $s.Arguments=$env:UNREPACK_ARGS; $s.WorkingDirectory=$env:UNREPACK_DIR; $s.Save(); \
+        Write-Output ('made '+$p)";
+    let exe_dir = g.path.parent().unwrap_or(Path::new("."));
+    let fallback = exe_dir
+        .ancestors()
+        .find_map(|a| a.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = if g.dir.is_empty() {
+        exe_dir.as_os_str().to_owned()
+    } else {
+        g.dir.clone().into()
+    };
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let ps = Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut cmd = Command::new(ps);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        SCRIPT,
+    ])
+    .env("UNREPACK_NAME", shortcut_name(&g.name, &fallback))
+    .env("UNREPACK_TARGET", &g.path)
+    .env("UNREPACK_ARGS", &g.params)
+    .env("UNREPACK_DIR", dir)
+    .env_remove("UNREPACK_FOLDER")
+    .stdin(Stdio::null())
+    .creation_flags(CREATE_NO_WINDOW);
+    if let Some(f) = folder {
+        cmd.env("UNREPACK_FOLDER", f);
+    }
+    let o = cmd
+        .output()
+        .map_err(|e| format!("Couldn't start PowerShell to make the shortcut: {e}"))?;
+    let out = String::from_utf8_lossy(&o.stdout);
+    match (o.status.success(), out.trim().split_once(' ')) {
+        (true, Some(("made", p))) => Ok(format!("Shortcut made: {p}")),
+        (true, Some(("has", p))) => Ok(format!("The shortcut is already there: {p}")),
+        _ => Err(format!(
+            "Couldn't make the shortcut: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+    }
+}
+
 fn human(b: u64) -> String {
     const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let (mut v, mut u) = (b as f64, 0);
@@ -345,6 +454,8 @@ struct Run {
     mode: Mode,
     /// Space ran low: the data file being read is freed as it is read.
     low: bool,
+    /// The game is unpacked; only its check may still be running.
+    done: bool,
     stopped: bool,
     exited: Option<bool>,
     pipes_closed: bool,
@@ -381,6 +492,8 @@ struct App {
     admin: bool,
     /// The last run unpacked the game, so there is a folder to open.
     unpacked: bool,
+    /// Where the last run says the game's .exe is.
+    game: Option<GameExe>,
     /// This program, as found at start: a swap by an update must not move it.
     exe: Option<PathBuf>,
     update: Update,
@@ -417,6 +530,7 @@ impl App {
             closing: false,
             admin: is_admin(),
             unpacked: false,
+            game: None,
             exe,
             update: Update::None,
             check_rx,
@@ -592,6 +706,7 @@ impl App {
         self.progress = None;
         self.outcome = None;
         self.unpacked = false;
+        self.game = None;
         let exe = match std::env::current_exe() {
             Ok(e) => e.with_file_name("unrepack.exe"),
             Err(e) => {
@@ -658,6 +773,7 @@ impl App {
             check_only: check,
             mode: self.mode,
             low: false,
+            done: false,
             stopped: false,
             exited: None,
             pipes_closed: false,
@@ -674,7 +790,22 @@ impl App {
                         self.progress = Some(p);
                         continue;
                     }
-                    run.low = freeing_after(run.low, &line);
+                    // What decoders print comes before this line, so only
+                    // the CLI's own `game:` line counts.
+                    run.done |= line.starts_with("done: ");
+                    if run.done
+                        && self.game.is_none()
+                        && let Some(mut g) = parse_game(&line)
+                    {
+                        if g.name.is_empty() {
+                            g.name = Path::new(self.out.trim())
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                        }
+                        self.game = Some(g);
+                    }
+                    run.low = !run.done && freeing_after(run.low, &line);
                     self.log.push(line);
                 }
                 Err(TryRecvError::Empty) => break,
@@ -702,7 +833,10 @@ impl App {
                 .find(|l| l.starts_with(prefix))
                 .cloned()
         };
-        self.outcome = Some(if run.stopped {
+        self.outcome = Some(if run.stopped && run.done {
+            self.unpacked = true;
+            Outcome::Stopped("The game is unpacked. Only its check was stopped.".into())
+        } else if run.stopped {
             let mut msg = "Stopped.".to_string();
             if !run.check_only {
                 msg += " Press Unpack again, with the same repack, folder and choices, to continue \
@@ -734,6 +868,8 @@ impl App {
             if !self.admin && self.log.iter().any(|l| l.contains("CLS error")) {
                 err += "\nThe decoders failed without administrator rights: restart as administrator and try again.";
             }
+            // The game is unpacked, but its check failed.
+            self.unpacked = run.done;
             Outcome::Failed(err)
         });
         if !ok || run.stopped {
@@ -979,6 +1115,40 @@ impl App {
             {
                 let _ = Command::new("explorer").arg(&self.out).spawn();
             }
+            let mut shortcut = None;
+            if self.unpacked
+                && let Some(g) = &self.game
+                && g.path.is_file()
+            {
+                let guess = if g.guess { " (a guess)" } else { "" };
+                if ui
+                    .button(format!("Show the game's .exe{guess}"))
+                    .on_hover_text(g.path.display().to_string())
+                    .clicked()
+                {
+                    // Explorer wants /select,"path" with its own quotes.
+                    let _ = Command::new("explorer")
+                        .raw_arg(format!("/select,\"{}\"", g.path.display()))
+                        .spawn();
+                }
+                if ui
+                    .button(format!("Create desktop shortcut{guess}"))
+                    .clicked()
+                {
+                    shortcut = Some(create_shortcut(None, g));
+                }
+            }
+            if let Some(r) = shortcut {
+                let ok = r.is_ok();
+                let msg = r.unwrap_or_else(|e| e);
+                self.outcome = Some(match self.outcome.take() {
+                    Some(Outcome::Ok(m)) if ok => Outcome::Ok(format!("{m}\n{msg}")),
+                    Some(Outcome::Ok(m) | Outcome::Failed(m)) => {
+                        Outcome::Failed(format!("{m}\n{msg}"))
+                    }
+                    _ => Outcome::Failed(msg),
+                });
+            }
         });
         if ui
             .add_enabled(
@@ -1003,6 +1173,7 @@ impl App {
             // The mode can't change during a run, and still shows the last run's after it.
             let step = match (phase.as_str(), self.mode) {
                 ("verifying", _) => "Step 1 of 2: checking every file before anything is changed",
+                ("checking", _) => "Checking the finished game",
                 ("extracting", Mode::DeleteEach | Mode::FreeAsRead | Mode::FreePerBlock) => {
                     "Step 2 of 2: unpacking"
                 }
@@ -1067,6 +1238,7 @@ impl App {
             return;
         }
         let destroys = self.stop_destroys();
+        let done = self.run.as_ref().is_some_and(|r| r.done);
         let mut answer = None;
         let defender = format!(
             "Windows Defender often flags a repack's decoders and Setup.exe and removes them while \
@@ -1106,6 +1278,11 @@ impl App {
                     "Each data file is deleted once all of it is unpacked and checked. Every file is checked \
                      first, before anything is deleted.\n\nunrepack runs the decoders that came with the download.",
                     "Unpack and delete",
+                ),
+                Ask::Stop | Ask::Close if done => (
+                    "Stop checking the game?",
+                    "The game is already unpacked. Only the check of its files stops.",
+                    "Stop",
                 ),
                 Ask::Stop | Ask::Close if destroys => (
                     "Stop now and lose part of the repack?",
@@ -1323,5 +1500,77 @@ mod tests {
             c.ends_with(r" -ExclusionPath 'D:\Bob''s Game [DODI Repack]'"),
             "{c}"
         );
+    }
+
+    #[test]
+    fn game_lines_and_shortcut_names() {
+        assert_eq!(
+            parse_game("game: C:\\G\\a.exe\t-w 1\tC:\\G\tMy Game"),
+            Some(GameExe {
+                path: r"C:\G\a.exe".into(),
+                params: "-w 1".into(),
+                dir: r"C:\G".into(),
+                name: "My Game".into(),
+                guess: false
+            })
+        );
+        let g = parse_game("game (a guess): C:\\G\\a b.exe").unwrap();
+        assert!(g.guess && g.params.is_empty() && g.name.is_empty());
+        assert_eq!(g.path, Path::new(r"C:\G\a b.exe"));
+        assert_eq!(parse_game("game: "), None);
+        assert_eq!(parse_game("gamer: x"), None);
+        assert_eq!(shortcut_name("A: B/C?*.", "F"), "A BC");
+        assert_eq!(shortcut_name(" ?? ", "Folder"), "Folder");
+        assert_eq!(shortcut_name("", ""), "Game");
+    }
+
+    #[test]
+    fn shortcut_is_made_once_and_never_overwrites() {
+        let d = std::env::temp_dir().join(format!("unrepack-lnk-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let root = std::env::var("SystemRoot").unwrap();
+        let game = |exe: &str, params: &str| GameExe {
+            path: Path::new(&root).join("System32").join(exe),
+            params: params.into(),
+            dir: String::new(),
+            name: "It's a \u{2019}test\u{2018} $x `y` \"z\"".into(),
+            guess: false,
+        };
+        let msg = create_shortcut(Some(&d), &game("notepad.exe", "a 'b' \u{2019}c")).unwrap();
+        assert!(msg.starts_with("Shortcut made: "), "{msg}");
+        assert!(
+            msg.ends_with("It's a \u{2019}test\u{2018} $x `y` z.lnk"),
+            "{msg}"
+        );
+        let again = create_shortcut(Some(&d), &game("notepad.exe", "a 'b' \u{2019}c")).unwrap();
+        assert!(
+            again.starts_with("The shortcut is already there"),
+            "{again}"
+        );
+        let other = create_shortcut(Some(&d), &game("calc.exe", "")).unwrap();
+        assert!(other.ends_with("z (2).lnk"), "{other}");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        let read = |f: &str| {
+            let o = Command::new(Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:F); $s.TargetPath+'|'+$s.Arguments+'|'+$s.WorkingDirectory")
+                .env("F", d.join(f))
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let n = "It's a \u{2019}test\u{2018} $x `y` z";
+        let t = Path::new(&root).join("System32");
+        assert_eq!(
+            read(&format!("{n}.lnk")).to_lowercase(),
+            format!(
+                "{}|a 'b' \u{2019}c|{}",
+                t.join("notepad.exe").display(),
+                t.display()
+            )
+            .to_lowercase()
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

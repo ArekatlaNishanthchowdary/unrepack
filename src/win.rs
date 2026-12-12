@@ -195,7 +195,13 @@ pub fn volume(path: &Path) -> io::Result<u32> {
 
 /// A file's hash through Windows' own BCrypt (no extra crate), written to
 /// `out`, which has the hash's length.
-fn bcrypt_hash(path: &Path, alg: BCRYPT_ALG_HANDLE, out: &mut [u8], name: &str) -> io::Result<()> {
+fn bcrypt_hash(
+    path: &Path,
+    alg: BCRYPT_ALG_HANDLE,
+    out: &mut [u8],
+    name: &str,
+    on_read: &mut dyn FnMut(u64),
+) -> io::Result<()> {
     use std::io::Read;
     use windows_sys::Win32::Security::Cryptography::{
         BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
@@ -219,6 +225,7 @@ fn bcrypt_hash(path: &Path, alg: BCRYPT_ALG_HANDLE, out: &mut [u8], name: &str) 
             if s != 0 {
                 return Err(fail(s));
             }
+            on_read(n as u64);
         }
         let s = unsafe { BCryptFinishHash(h, out.as_mut_ptr(), out.len() as u32, 0) };
         if s != 0 {
@@ -231,14 +238,25 @@ fn bcrypt_hash(path: &Path, alg: BCRYPT_ALG_HANDLE, out: &mut [u8], name: &str) 
 }
 
 pub fn md5(path: &Path) -> io::Result<[u8; 16]> {
+    md5_with(path, &mut |_| {})
+}
+
+/// `md5`, telling `on_read` how many bytes each read took.
+pub fn md5_with(path: &Path, on_read: &mut dyn FnMut(u64)) -> io::Result<[u8; 16]> {
     let mut out = [0u8; 16];
-    bcrypt_hash(path, BCRYPT_MD5_ALG_HANDLE, &mut out, "MD5")?;
+    bcrypt_hash(path, BCRYPT_MD5_ALG_HANDLE, &mut out, "MD5", on_read)?;
     Ok(out)
 }
 
 pub fn sha256(path: &Path) -> io::Result<[u8; 32]> {
     let mut out = [0u8; 32];
-    bcrypt_hash(path, BCRYPT_SHA256_ALG_HANDLE, &mut out, "SHA-256")?;
+    bcrypt_hash(
+        path,
+        BCRYPT_SHA256_ALG_HANDLE,
+        &mut out,
+        "SHA-256",
+        &mut |_| {},
+    )?;
     Ok(out)
 }
 

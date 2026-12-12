@@ -5,8 +5,10 @@
 #[macro_use]
 mod log;
 mod builtin;
+mod check;
 mod extract;
 mod freearc;
+mod game;
 mod ifps;
 mod inno;
 mod recipe;
@@ -37,6 +39,8 @@ Usage:
   unrepack extract <repack folder | data files... | zip files...> -o <output folder> [options]
   unrepack parts <repack folder>              which data files always install, and which
                                               are languages or extras to choose from
+  unrepack check <game folder>                check a finished FitGirl game against the MD5 list
+                                              in its _Redist folder (read-only)
   unrepack decoders <Setup.exe> -o <folder>   copy the decoders out of the installer
   unrepack update [--check]                   install the newest release from github.com
                                               (the only command that uses the network);
@@ -67,6 +71,10 @@ Options:
                     before any of it is gone; it doubles the time
   --no-verify       skip that pass even when freeing or deleting (removes the safety net)
   --yes             don't ask before freeing or deleting
+
+A finished extraction says where the game's .exe is, `game: <path>` when Setup.exe
+declares a shortcut to it, else `game (a guess): <path>`. When the repack brought
+an MD5 list (FitGirl's), the unpacked game is checked against it too.
 
 A stopped extraction (crash, power cut, closed window, decoder error) continues where
 it left off when the same command is run again: the output folder remembers it.
@@ -922,12 +930,10 @@ fn confirm(question: &str) -> Result<bool> {
 /// `<hash> *..\fg-01.bin` lines of FitGirl's MD5 lists: (lowercase file
 /// name, lowercase hash).
 fn md5_list(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .filter_map(|l| {
-            let (h, f) = l.trim().split_once(' ')?;
-            let f = f.trim_start_matches('*').rsplit(['\\', '/']).next()?;
-            (h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                .then(|| (f.to_lowercase(), h.to_lowercase()))
+    check::lines(text)
+        .filter_map(|(_, h, f)| {
+            let f = f.rsplit(['\\', '/']).next()?;
+            Some((f.to_lowercase(), h.to_lowercase()))
         })
         .collect()
 }
@@ -1052,6 +1058,8 @@ fn extract_cmd(a: Args) -> Result<()> {
     // Archives Setup unpacks into its temp folder for later steps: (file,
     // the folder in it that's wanted, index).
     let mut tools = Vec::new();
+    // The MD5 lists Setup puts in the game folder, for the finished check.
+    let mut lists: Vec<String> = Vec::new();
     let files = match &steps {
         None => files,
         Some(steps) => {
@@ -1322,6 +1330,10 @@ fn extract_cmd(a: Args) -> Result<()> {
             "Setup.exe puts these in the game folder itself: {}",
             own.join(", ")
         );
+        lists = own
+            .into_iter()
+            .filter(|n| n.to_ascii_lowercase().ends_with(".md5"))
+            .collect();
     }
     let out_volume = win::volume(&out)?;
     let present = || jobs.iter().map(|(f, _)| f).filter(|f| f.exists());
@@ -1675,6 +1687,21 @@ fn extract_cmd(a: Args) -> Result<()> {
             human(total_out),
             out.display()
         );
+        game::announce(&out, setup_in(&src_dir).as_deref());
+        // Setup's steps were followed, so every file is final: a mismatch is
+        // an error, though the game is unpacked. A step may have joined or
+        // deleted lists; only those still there are used.
+        let lists: Vec<PathBuf> = lists
+            .iter()
+            .map(|n| out.join(n))
+            .filter(|p| p.is_file())
+            .collect();
+        if !lists.is_empty() {
+            let r = check::run(&out, &lists)?;
+            if r.total > 0 {
+                check::report(&r, true)?;
+            }
+        }
         return Ok(());
     }
     journal.lazy_end = mode == Mode::Keep;
@@ -1702,6 +1729,7 @@ fn extract_cmd(a: Args) -> Result<()> {
     journal.finish()?;
     let _ = fs::remove_dir(&dec.work);
     say!("done: {} in {}", human(total_out), out.display());
+    game::announce(&out, setup_in(&src_dir).filter(|_| !zips).as_deref());
     Ok(())
 }
 
@@ -1723,6 +1751,12 @@ fn main() -> ExitCode {
                     bail!("usage: unrepack parts <repack folder>");
                 };
                 parts_cmd(dir)
+            }
+            "check" => {
+                let [dir] = a.inputs.as_slice() else {
+                    bail!("usage: unrepack check <game folder>");
+                };
+                check::check_cmd(dir)
             }
             "decoders" => {
                 let (Some(setup), Some(out), 1) = (a.inputs.first(), &a.out, a.inputs.len()) else {
