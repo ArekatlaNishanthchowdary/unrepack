@@ -7,7 +7,7 @@
 
 use std::io::Read;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -259,6 +259,75 @@ fn restart_as_admin() -> bool {
     r as usize > 32
 }
 
+/// What the window does about a release newer than this one.
+#[derive(Debug, PartialEq)]
+enum UpdatePlan {
+    Nothing,
+    /// Nothing is started yet: install it right away.
+    Install,
+    /// The user has begun: say so, and let them choose when.
+    Offer,
+}
+
+fn update_plan(newer: bool, untouched: bool) -> UpdatePlan {
+    match (newer, untouched) {
+        (false, _) => UpdatePlan::Nothing,
+        (true, true) => UpdatePlan::Install,
+        (true, false) => UpdatePlan::Offer,
+    }
+}
+
+/// The version in `unrepack update --check`'s `update available: X.Y.Z`.
+fn parse_check(out: &str) -> Option<String> {
+    let v = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("update available: "))?;
+    (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')).then(|| v.into())
+}
+
+/// Runs `unrepack.exe <args>` hidden on a thread: its output, or its
+/// `error: ` text if it fails.
+fn spawn_cli(
+    exe: PathBuf,
+    args: &'static [&'static str],
+    ctx: &egui::Context,
+) -> Receiver<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let r = Command::new(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| e.to_string())
+            .and_then(|o| {
+                let out = String::from_utf8_lossy(&o.stdout).into_owned();
+                if o.status.success() {
+                    return Ok(out);
+                }
+                let err = String::from_utf8_lossy(&o.stderr);
+                Err(err
+                    .lines()
+                    .rev()
+                    .find_map(|l| l.strip_prefix("error: "))
+                    .unwrap_or("unrepack failed")
+                    .to_string())
+            });
+        let _ = tx.send(r);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+enum Update {
+    None,
+    /// A newer version, for the user to accept.
+    Offer(String),
+    Installing(String),
+    Failed(String),
+}
+
 struct Run {
     child: Child,
     rx: Receiver<String>,
@@ -302,10 +371,27 @@ struct App {
     admin: bool,
     /// The last run unpacked the game, so there is a folder to open.
     unpacked: bool,
+    /// This program, as found at start: a swap by an update must not move it.
+    exe: Option<PathBuf>,
+    update: Update,
+    check_rx: Option<Receiver<Result<String, String>>>,
+    install_rx: Option<Receiver<Result<String, String>>>,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(ctx: &egui::Context) -> Self {
+        let exe = std::env::current_exe().ok();
+        // A failed check (offline, GitHub down) is silent.
+        let check_rx = exe
+            .as_ref()
+            .filter(|_| std::env::var_os("UNREPACK_NO_UPDATE").is_none())
+            .map(|e| {
+                spawn_cli(
+                    e.with_file_name("unrepack.exe"),
+                    &["update", "--check"],
+                    ctx,
+                )
+            });
         App {
             repack: String::new(),
             parts: Vec::new(),
@@ -321,6 +407,78 @@ impl App {
             closing: false,
             admin: is_admin(),
             unpacked: false,
+            exe,
+            update: Update::None,
+            check_rx,
+            install_rx: None,
+        }
+    }
+
+    /// Nothing run, asked or chosen yet.
+    fn untouched(&self) -> bool {
+        self.run.is_none()
+            && self.ask.is_none()
+            && self.repack.trim().is_empty()
+            && self.out.trim().is_empty()
+    }
+
+    fn installing(&self) -> bool {
+        matches!(self.update, Update::Installing(_))
+    }
+
+    /// Runs `unrepack update`. ponytail: a run can't start meanwhile (the
+    /// buttons are off), and the CLI finishes by itself if the window closes.
+    fn install(&mut self, ctx: &egui::Context, version: String) {
+        if let Some(exe) = &self.exe {
+            self.install_rx = Some(spawn_cli(
+                exe.with_file_name("unrepack.exe"),
+                &["update"],
+                ctx,
+            ));
+            self.update = Update::Installing(version);
+        }
+    }
+
+    /// Takes in the version check, and the install that follows it.
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.check_rx
+            && let r = rx.try_recv()
+            && !matches!(r, Err(TryRecvError::Empty))
+        {
+            self.check_rx = None;
+            let v = r.ok().and_then(Result::ok).as_deref().and_then(parse_check);
+            let plan = update_plan(v.is_some(), self.untouched());
+            if let Some(v) = v {
+                match plan {
+                    UpdatePlan::Install => self.install(ctx, v),
+                    _ => self.update = Update::Offer(v),
+                }
+            }
+        }
+        if let Some(rx) = &self.install_rx
+            && let r = rx.try_recv()
+            && !matches!(r, Err(TryRecvError::Empty))
+        {
+            self.install_rx = None;
+            let Update::Installing(v) = std::mem::replace(&mut self.update, Update::None) else {
+                return;
+            };
+            match r.map_err(|e| e.to_string()).and_then(|r| r) {
+                Err(e) => self.update = Update::Failed(format!("Update failed: {e}")),
+                // The new program, with the check off so a bad release can't loop.
+                Ok(_) => match self
+                    .exe
+                    .as_ref()
+                    .map(|e| Command::new(e).env("UNREPACK_NO_UPDATE", "1").spawn())
+                {
+                    Some(Ok(_)) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    _ => {
+                        self.update = Update::Failed(format!(
+                            "Updated to {v}, but unrepack-gui.exe didn't start again. Start it yourself."
+                        ))
+                    }
+                },
+            }
         }
     }
 
@@ -403,6 +561,9 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context, check: bool) {
+        if self.installing() {
+            return;
+        }
         if self.repack.trim().is_empty() || self.out.trim().is_empty() {
             self.outcome = Some(Outcome::Failed(
                 "Choose the repack folder and where to install first.".into(),
@@ -610,6 +771,7 @@ impl App {
     fn body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let running = self.run.is_some();
+        let installing = self.installing();
         ui.heading(RichText::new("unrepack").strong());
         ui.label(
             RichText::new(
@@ -618,6 +780,45 @@ impl App {
             .weak(),
         );
         ui.add_space(4.0);
+
+        let info = ui.visuals().hyperlink_color;
+        match &self.update {
+            Update::None => {}
+            Update::Installing(v) => banner(ui, info, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!("Updating to {v}…"))
+                            .color(info)
+                            .strong(),
+                    );
+                });
+            }),
+            Update::Offer(v) => {
+                let v = v.clone();
+                banner(ui, info, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Version {v} is out."))
+                                .color(info)
+                                .strong(),
+                        );
+                        if ui
+                            .add_enabled(!running, egui::Button::new("Update and restart"))
+                            .clicked()
+                        {
+                            self.install(&ctx, v);
+                        }
+                    });
+                });
+            }
+            Update::Failed(m) => {
+                let err = ui.visuals().error_fg_color;
+                banner(ui, err, |ui| {
+                    ui.label(RichText::new(m).color(err).strong());
+                });
+            }
+        }
 
         if !self.admin {
             let warn = ui.visuals().warn_fg_color;
@@ -630,7 +831,10 @@ impl App {
                     );
                     ui.label("The repacks' decoders need it to unpack; Check space works without.");
                     if ui
-                        .add_enabled(!running, egui::Button::new("Restart as administrator"))
+                        .add_enabled(
+                            !running && !installing,
+                            egui::Button::new("Restart as administrator"),
+                        )
                         .clicked()
                         && restart_as_admin()
                     {
@@ -736,7 +940,7 @@ impl App {
             let unpack = egui::Button::new(RichText::new("Unpack").strong().color(Color32::WHITE))
                 .fill(ui.visuals().selection.bg_fill)
                 .min_size(egui::vec2(120.0, 32.0));
-            if ui.add_enabled(!running, unpack).clicked() {
+            if ui.add_enabled(!running && !installing, unpack).clicked() {
                 if self.mode == Mode::Keep {
                     self.start(&ctx, false);
                 } else {
@@ -745,7 +949,10 @@ impl App {
             }
             let side = egui::vec2(0.0, 32.0);
             if ui
-                .add_enabled(!running, egui::Button::new("Check space").min_size(side))
+                .add_enabled(
+                    !running && !installing,
+                    egui::Button::new("Check space").min_size(side),
+                )
                 .clicked()
             {
                 self.start(&ctx, true);
@@ -956,6 +1163,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll();
+        self.poll_update(&ctx);
         if self.run.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
             // Closing the window would leave the CLI running unseen, or kill
@@ -985,7 +1193,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            Ok(Box::new(App::new(&cc.egui_ctx)))
         }),
     )
 }
@@ -1059,6 +1267,21 @@ mod tests {
         );
         assert_eq!(parse_progress("rzw: 42% done"), None);
         assert_eq!(parse_progress("@progress extracting x 10"), None);
+    }
+
+    #[test]
+    fn update_plans_and_check_output() {
+        assert_eq!(update_plan(false, true), UpdatePlan::Nothing);
+        assert_eq!(update_plan(false, false), UpdatePlan::Nothing);
+        assert_eq!(update_plan(true, true), UpdatePlan::Install);
+        assert_eq!(update_plan(true, false), UpdatePlan::Offer);
+        assert_eq!(
+            parse_check("update available: 0.3.2\r\n"),
+            Some("0.3.2".into())
+        );
+        assert_eq!(parse_check("up to date: 0.3.1\n"), None);
+        assert_eq!(parse_check("update available: \n"), None);
+        assert_eq!(parse_check("update available: 1.2.3; calc"), None);
     }
 
     #[test]

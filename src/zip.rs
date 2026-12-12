@@ -419,6 +419,21 @@ pub mod tests {
         }
     }
 
+    /// `unrepack update` unpacks a download with this: no name may leave the
+    /// folder. A leading slash is dropped, which keeps the file inside.
+    #[test]
+    fn names_cannot_leave_the_folder() {
+        for bad in ["../a", "..\\a", "a/../../b", "C:/a", "C:\\a"] {
+            let e = format!(
+                "{:#}",
+                open_bytes(&build(&[item(bad, b"x", false)], false)).unwrap_err()
+            );
+            assert!(e.contains("unsafe"), "{bad}: {e}");
+        }
+        let a = open_bytes(&build(&[item("/abs/a", b"x", false)], false)).unwrap();
+        assert_eq!(a.blocks[0].entries[0].path, Path::new("abs/a"));
+    }
+
     #[test]
     fn refusals() {
         let mut enc = item("a", b"x", false);

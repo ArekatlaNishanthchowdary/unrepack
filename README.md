@@ -54,6 +54,16 @@ Run `unrepack-gui.exe` as administrator; the repacks' decoders don't work withou
 
 Keep `unrepack-gui.exe`, `unrepack.exe` and `unrepack-clshost.exe` in the same folder.
 
+### Updates
+
+The app checks github.com when it starts and updates itself to the newest published release, after checking the download's SHA-256. If you have already begun choosing a repack, it asks first instead. It never updates during an unpacking. Set the environment variable `UNREPACK_NO_UPDATE` to turn the check off.
+
+On the command line nothing happens by itself. `unrepack update` installs the newest release, and `unrepack update --check` only says whether there is one. These are the only commands that use the network.
+
+Versions before 0.3.2 can't update themselves: download the newest release once by hand.
+
+The SHA-256 comes from the same release as the download. It catches a damaged or cut-off download. It does not protect against someone who has taken over the GitHub account; only signing the release would.
+
 ### See whether it fits
 
 ```bash

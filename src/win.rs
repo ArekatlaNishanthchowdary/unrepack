@@ -9,6 +9,9 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_ALG_HANDLE, BCRYPT_MD5_ALG_HANDLE, BCRYPT_SHA256_ALG_HANDLE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetDiskFreeSpaceExW,
     GetFileInformationByHandle, GetVolumeInformationByHandleW,
@@ -191,26 +194,17 @@ pub fn volume(path: &Path) -> io::Result<u32> {
     Ok(info.dwVolumeSerialNumber)
 }
 
-/// A file's MD5, through Windows' own BCrypt (no extra crate).
-pub fn md5(path: &Path) -> io::Result<[u8; 16]> {
+/// A file's hash through Windows' own BCrypt (no extra crate), written to
+/// `out`, which has the hash's length.
+fn bcrypt_hash(path: &Path, alg: BCRYPT_ALG_HANDLE, out: &mut [u8], name: &str) -> io::Result<()> {
     use std::io::Read;
     use windows_sys::Win32::Security::Cryptography::{
-        BCRYPT_MD5_ALG_HANDLE, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
-        BCryptHashData,
+        BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
     };
-    let fail = |s: i32| io::Error::other(format!("MD5 failed (NTSTATUS {s:#x})"));
+    let fail = |s: i32| io::Error::other(format!("{name} failed (NTSTATUS {s:#x})"));
     let mut h = std::ptr::null_mut();
-    let s = unsafe {
-        BCryptCreateHash(
-            BCRYPT_MD5_ALG_HANDLE,
-            &mut h,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
-            0,
-            0,
-        )
-    };
+    let s =
+        unsafe { BCryptCreateHash(alg, &mut h, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0) };
     if s != 0 {
         return Err(fail(s));
     }
@@ -227,15 +221,26 @@ pub fn md5(path: &Path) -> io::Result<[u8; 16]> {
                 return Err(fail(s));
             }
         }
-        let mut out = [0u8; 16];
-        let s = unsafe { BCryptFinishHash(h, out.as_mut_ptr(), 16, 0) };
+        let s = unsafe { BCryptFinishHash(h, out.as_mut_ptr(), out.len() as u32, 0) };
         if s != 0 {
             return Err(fail(s));
         }
-        Ok(out)
+        Ok(())
     })();
     unsafe { BCryptDestroyHash(h) };
     res
+}
+
+pub fn md5(path: &Path) -> io::Result<[u8; 16]> {
+    let mut out = [0u8; 16];
+    bcrypt_hash(path, BCRYPT_MD5_ALG_HANDLE, &mut out, "MD5")?;
+    Ok(out)
+}
+
+pub fn sha256(path: &Path) -> io::Result<[u8; 32]> {
+    let mut out = [0u8; 32];
+    bcrypt_hash(path, BCRYPT_SHA256_ALG_HANDLE, &mut out, "SHA-256")?;
+    Ok(out)
 }
 
 /// Memory Windows can still promise (commit limit minus what's committed),

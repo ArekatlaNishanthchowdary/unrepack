@@ -356,6 +356,35 @@ fn one_cls_stage_through_the_host() {
     assert!(!arc.exists());
 }
 
+/// An extraction holds the host next to unrepack.exe open, so an update
+/// can't swap it (see update.rs); the host must still start.
+#[test]
+fn the_host_starts_while_the_extraction_holds_it() {
+    let Some((dir, host)) = decoders() else {
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let app = t.path().join("app");
+    fs::create_dir(&app).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_unrepack"), app.join("unrepack.exe")).unwrap();
+    fs::copy(host, app.join("unrepack-clshost.exe")).unwrap();
+    let arc = t.path().join("data1.doi");
+    write_archive(&arc, "copy", &sample_files(), false);
+    let out = t.path().join("out");
+    let o = Command::new(app.join("unrepack.exe"))
+        .args([
+            "extract".as_ref(),
+            arc.as_os_str(),
+            "-o".as_ref(),
+            out.as_os_str(),
+        ])
+        .args(["--decoders".as_ref(), dir.as_os_str(), "--yes".as_ref()])
+        .output()
+        .unwrap();
+    ok(&o);
+    assert_extracted(&out, &sample_files());
+}
+
 #[test]
 fn two_cls_stages_chained() {
     if decoders().is_none() {

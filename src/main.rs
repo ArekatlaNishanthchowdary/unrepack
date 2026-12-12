@@ -12,6 +12,7 @@ mod inno;
 mod recipe;
 mod resume;
 mod tornado;
+mod update;
 mod win;
 mod zip;
 
@@ -37,6 +38,9 @@ Usage:
   unrepack parts <repack folder>              which data files always install, and which
                                               are languages or extras to choose from
   unrepack decoders <Setup.exe> -o <folder>   copy the decoders out of the installer
+  unrepack update [--check]                   install the newest release from github.com
+                                              (the only command that uses the network);
+                                              --check only says whether there is one
 
 A folder extracts every data file in it, or every ZIP if it has no data files
 (stored and deflate entries; no passwords). To choose languages and extras as the
@@ -1009,6 +1013,8 @@ fn extract_cmd(a: Args) -> Result<()> {
         .context("say where to extract with -o <folder>")?;
     let out = std::path::absolute(&out)?;
     win::watch_memory();
+    // Held to the end of the run, so `unrepack update` can't swap the host.
+    let _host = update::hold_host();
     // An extraction that stopped left its journal in the output folder; it
     // names the data files, some of which may be deleted by now.
     let mut prior = resume::peek(&out)?;
@@ -1699,6 +1705,7 @@ fn main() -> ExitCode {
                 say!("{n} files, every SHA-1 matching, in {}", out.display());
                 Ok(())
             }
+            "update" => update::run(a.check),
             _ => {
                 print!("{USAGE}");
                 Ok(())
