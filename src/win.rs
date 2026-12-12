@@ -145,7 +145,6 @@ pub fn punch(file: &File, start: u64, end: u64) -> io::Result<()> {
 }
 
 /// Bytes the file really occupies, less than its length once punched.
-#[cfg(test)]
 pub fn allocated(path: &Path) -> io::Result<u64> {
     let mut high = 0u32;
     let low = unsafe {

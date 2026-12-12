@@ -97,6 +97,16 @@ fn parse_progress(line: &str) -> Option<(String, u64, u64)> {
     Some((phase, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
 }
 
+/// Whether the data file being read is freed as it is read, after this line
+/// of the CLI's: from when space runs low until the next data file starts. A
+/// decoder's own `extracting x` doesn't count.
+fn freeing_after(low: bool, line: &str) -> bool {
+    let next = line
+        .strip_prefix("extracting ")
+        .is_some_and(|f| Path::new(f).is_absolute());
+    line.starts_with("space is low: freeing ") || (low && !next)
+}
+
 fn human(b: u64) -> String {
     const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let (mut v, mut u) = (b as f64, 0);
@@ -333,8 +343,8 @@ struct Run {
     rx: Receiver<String>,
     check_only: bool,
     mode: Mode,
-    /// The CLI reached the pass that changes the repack.
-    extracting: bool,
+    /// Space ran low: the data file being read is freed as it is read.
+    low: bool,
     stopped: bool,
     exited: Option<bool>,
     pipes_closed: bool,
@@ -647,7 +657,7 @@ impl App {
             rx,
             check_only: check,
             mode: self.mode,
-            extracting: false,
+            low: false,
             stopped: false,
             exited: None,
             pipes_closed: false,
@@ -661,11 +671,10 @@ impl App {
             match run.rx.try_recv() {
                 Ok(line) => {
                     if let Some(p) = parse_progress(&line) {
-                        run.extracting |= p.0 == "extracting";
                         self.progress = Some(p);
                         continue;
                     }
-                    run.extracting |= line == "extracting" || line.starts_with("extracting ");
+                    run.low = freeing_after(run.low, &line);
                     self.log.push(line);
                 }
                 Err(TryRecvError::Empty) => break,
@@ -698,7 +707,7 @@ impl App {
             if !run.check_only {
                 msg += " Press Unpack again, with the same repack, folder and choices, to continue \
                          where it stopped.";
-                if run.mode == Mode::FreeAsRead && run.extracting {
+                if run.mode == Mode::FreeAsRead && run.low {
                     msg += " The data file being read was partly freed: if so, unrepack names it, \
                              to download again.";
                 }
@@ -741,11 +750,12 @@ impl App {
         }
     }
 
-    /// Stopping now loses part of the data file being read.
+    /// Stopping now loses part of the data file being read: space ran low,
+    /// so it is being freed. Until then it is whole.
     fn stop_destroys(&self) -> bool {
         self.run
             .as_ref()
-            .is_some_and(|r| !r.check_only && r.mode == Mode::FreeAsRead && r.extracting)
+            .is_some_and(|r| !r.check_only && r.mode == Mode::FreeAsRead && r.low)
     }
 
     fn folder_row(
@@ -909,8 +919,8 @@ impl App {
                         (
                             Mode::FreeAsRead,
                             "Free the repack while reading it",
-                            "Least space. A crash or power cut partway loses the data file being read: \
-                             you'd download that one again.",
+                            "Least space. If the drive runs low on space, a crash or power cut after that \
+                             loses the data file being read: you'd download that one again.",
                             true,
                         )
                     },
@@ -1076,8 +1086,9 @@ impl App {
                 ),
                 Ask::Extract if self.mode == Mode::FreeAsRead => (
                     "Free the repack while reading it?",
-                    "This frees the repack's bytes as they are read. If the run stops partway (a crash, a \
-                     power cut, a decoder failure), the data file being read is partly gone: pressing Unpack \
+                    "Each block of the repack is freed once its files are on disk. If the drive runs low on \
+                     space, the block being read is freed as it is read. If the run stops after that (a crash, \
+                     a power cut, a decoder failure), the data file being read is partly gone: pressing Unpack \
                      again finishes everything else and names that one file to download again. Every file is \
                      checked first, before anything is freed.\n\n\
                      unrepack runs the decoders that came with the download.",
@@ -1098,9 +1109,16 @@ impl App {
                 ),
                 Ask::Stop | Ask::Close if destroys => (
                     "Stop now and lose part of the repack?",
-                    "The data file being read is partly freed already. Stopping now means downloading that \
-                     data file again; pressing Unpack again continues with everything else.",
+                    "Space ran low, so the data file being read is partly freed already. Stopping now means \
+                     downloading that data file again; pressing Unpack again continues with everything else.",
                     "Stop anyway",
+                ),
+                Ask::Stop | Ask::Close if self.mode == Mode::FreeAsRead => (
+                    "Stop unpacking?",
+                    "Space hasn't run low, so the data file being read is still whole: press Unpack again, with \
+                     the same repack, folder and choices, to continue where it stopped. Only one of Setup's own \
+                     commands can't be continued: if one is running, let it finish first.",
+                    "Stop",
                 ),
                 Ask::Stop | Ask::Close => (
                     "Stop unpacking?",
@@ -1267,6 +1285,16 @@ mod tests {
         );
         assert_eq!(parse_progress("rzw: 42% done"), None);
         assert_eq!(parse_progress("@progress extracting x 10"), None);
+    }
+
+    #[test]
+    fn stopping_is_a_loss_from_low_space_to_the_next_data_file() {
+        let after = |lines: &[&str]| lines.iter().fold(false, |l, x| freeing_after(l, x));
+        let low = "space is low: freeing data1.doi as it is read from here on";
+        assert!(!after(&["extracting", r"extracting C:\r\data1.doi"]));
+        assert!(after(&[r"extracting C:\r\data1.doi", low, "rzw: 42% done"]));
+        assert!(after(&[low, "extracting", "extracting textures"]));
+        assert!(!after(&[low, r"extracting C:\r\data2.doi"]));
     }
 
     #[test]

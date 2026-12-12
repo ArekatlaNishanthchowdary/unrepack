@@ -696,25 +696,62 @@ fn zip_of(files: &[File], zip: &Path) {
     assert!(ps.success());
 }
 
-/// Runs `args` with `UNREPACK_TEST_CRASH=<crash>`, which must stop it, and
-/// returns what running them again without it gives. Both checkpoint after
-/// every block, so a rerun has done blocks to skip.
-fn crash_then_rerun(args: &[&std::ffi::OsStr], crash: &str) -> std::process::Output {
-    let run = |crash: Option<&str>| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_unrepack"));
-        c.args(args).env("UNREPACK_TEST_CHECKPOINT", "1");
-        if let Some(x) = crash {
-            c.env("UNREPACK_TEST_CRASH", x);
-        }
-        c.output().unwrap()
-    };
-    let o = run(Some(crash));
-    assert!(
-        !o.status.success(),
-        "{crash}: the run should have stopped\n{}",
-        String::from_utf8_lossy(&o.stderr)
-    );
-    run(None)
+/// `UNREPACK_TEST_RESERVE` for --free-as-read with room to spare, so that the
+/// block being decoded is kept whole, and with space low from the start.
+const ROOMY: &str = "0";
+const LOW: &str = "18446744073709551615";
+
+/// Runs `args` with that reserve, stopped by `UNREPACK_TEST_CRASH=<crash>` if
+/// there is one, with a checkpoint after every block.
+fn run(args: &[&std::ffi::OsStr], reserve: &str, crash: Option<&str>) -> std::process::Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_unrepack"));
+    c.args(args)
+        .env("UNREPACK_TEST_CHECKPOINT", "1")
+        .env("UNREPACK_TEST_RESERVE", reserve);
+    if let Some(x) = crash {
+        c.env("UNREPACK_TEST_CRASH", x);
+    }
+    let o = c.output().unwrap();
+    if let Some(x) = crash {
+        assert!(
+            !o.status.success(),
+            "{x}: the run should have stopped\n{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    o
+}
+
+/// Runs `args` until `crash` stops them, and returns what running them again
+/// without it gives.
+fn crash_then_rerun(args: &[&std::ffi::OsStr], reserve: &str, crash: &str) -> std::process::Output {
+    run(args, reserve, Some(crash));
+    run(args, reserve, None)
+}
+
+/// How often --free-as-read said it started freeing what it reads.
+fn said_low(o: &std::process::Output) -> usize {
+    String::from_utf8_lossy(&o.stderr)
+        .lines()
+        .filter(|l| l.starts_with("space is low: freeing "))
+        .count()
+}
+
+/// Checks that the MiB units `freed` of `now` are zeros and the rest is as in
+/// `before`.
+fn assert_freed(now: &Path, before: &[u8], freed: std::ops::Range<usize>) {
+    let mut want = before.to_vec();
+    want[freed.start << 20..freed.end << 20].fill(0);
+    let now = fs::read(now).unwrap();
+    assert_eq!(now.len(), want.len());
+    let wrong: Vec<usize> = now
+        .chunks(1 << 20)
+        .zip(want.chunks(1 << 20))
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(wrong.is_empty(), "units {wrong:?} aren't as expected");
 }
 
 fn no_leftovers(out: &Path) {
@@ -747,11 +784,14 @@ fn zips_resume_after_a_crash_at_every_step_in_every_mode() {
     zip_of(&files[..2], &template.path().join("a.zip"));
     zip_of(&files[2..], &template.path().join("b.zip"));
     // a.zip's two files are blocks 1-2 and checkpoints 1-2; b.zip's are 3-4.
-    for mode in [
-        "--yes",
-        "--delete-each",
-        "--free-as-read",
-        "--free-per-block",
+    for (mode, reserve) in [
+        ("--yes", ROOMY),
+        ("--delete-each", ROOMY),
+        ("--free-as-read", ROOMY),
+        // An entry this small is only freed once all of it is read, so a stop
+        // halfway loses nothing here either.
+        ("--free-as-read", LOW),
+        ("--free-per-block", ROOMY),
     ] {
         for crash in [
             "block:1",
@@ -760,12 +800,6 @@ fn zips_resume_after_a_crash_at_every_step_in_every_mode() {
             "block:3",
             "bytes:2000000",
         ] {
-            // Inside an entry, freed as read: whether its bytes are gone yet
-            // depends on how far the decoder read ahead. The FreeArc tests
-            // below cover both outcomes.
-            if mode == "--free-as-read" && crash.starts_with("bytes") {
-                continue;
-            }
             let t = tempfile::tempdir().unwrap();
             let dl = t.path().join("download");
             fs::create_dir_all(&dl).unwrap();
@@ -781,7 +815,7 @@ fn zips_resume_after_a_crash_at_every_step_in_every_mode() {
                 "--yes".as_ref(),
                 mode.as_ref(),
             ];
-            let o = crash_then_rerun(&args, crash);
+            let o = crash_then_rerun(&args, reserve, crash);
             ok(&o);
             let said = String::from_utf8_lossy(&o.stdout);
             assert!(
@@ -795,6 +829,129 @@ fn zips_resume_after_a_crash_at_every_step_in_every_mode() {
             }
         }
     }
+}
+
+/// With room to spare, a stop inside a block, all of it read, leaves the data
+/// file whole: the same copy continues, and the files the stopped run left are
+/// counted as free space and replaced.
+#[test]
+fn with_room_to_spare_a_crash_inside_a_block_loses_nothing() {
+    for method in ["storing", "copy"] {
+        let mut extra: Vec<&std::ffi::OsStr> = Vec::new();
+        if method == "copy" {
+            let Some((dir, host)) = decoders() else {
+                continue;
+            };
+            extra = vec![
+                "--decoders".as_ref(),
+                dir.as_os_str(),
+                "--host".as_ref(),
+                host.as_os_str(),
+            ];
+        }
+        let t = tempfile::tempdir().unwrap();
+        let arc = t.path().join("data1.doi");
+        let marker = t.path().join("data1.doi.unrepack-consumed");
+        write_archive(&arc, method, &sample_files(), false);
+        let before = fs::read(&arc).unwrap();
+        let (out, other) = (t.path().join("out"), t.path().join("other"));
+        let args = |out: &'static str| -> Vec<std::ffi::OsString> {
+            let mut a: Vec<std::ffi::OsString> = vec!["extract".into(), arc.clone().into()];
+            a.extend(["-o".into(), t.path().join(out).into()]);
+            a.extend(["--yes".into(), "--free-as-read".into()]);
+            a.extend(extra.iter().map(|s| s.to_os_string()));
+            a
+        };
+        let (to_out, to_other) = (args("out"), args("other"));
+        let to_out: Vec<&std::ffi::OsStr> = to_out.iter().map(|s| s.as_os_str()).collect();
+        let to_other: Vec<&std::ffi::OsStr> = to_other.iter().map(|s| s.as_os_str()).collect();
+
+        let total: usize = sample_files().iter().map(|f| f.data.len()).sum();
+        let o = run(&to_out, ROOMY, Some(&format!("bytes:{total}")));
+        assert_eq!(said_low(&o), 0);
+        assert!(fs::read(&arc).unwrap() == before, "{method}: not whole");
+        assert!(!marker.exists(), "{method}");
+        // Nothing is gone, so another extraction may have it too.
+        ok(&run(
+            &[&to_other[..], &["--check".as_ref()]].concat(),
+            ROOMY,
+            None,
+        ));
+        assert!(!other.join(".unrepack-resume").exists());
+
+        // What the stopped run wrote: a whole file and one it was in.
+        let (big, part) = (
+            out.join("game/data/big.bin"),
+            out.join("root.ini.unrepack-part"),
+        );
+        assert!(big.exists() && part.exists());
+        fs::write(&part, vec![1; 1 << 20]).unwrap();
+        fs::write(out.join("mine.txt"), "mine").unwrap();
+        let count = |o: &std::process::Output| {
+            ok(o);
+            let s = String::from_utf8_lossy(&o.stdout);
+            // 3 MiB, 5 bytes of readme.txt and the 1 MiB above.
+            assert!(s.contains("4.19 MB of what counts as free"), "{s}");
+        };
+        count(&run(
+            &[&to_out[..], &["--check".as_ref()]].concat(),
+            ROOMY,
+            None,
+        ));
+        assert!(big.exists() && part.exists(), "--check changed something");
+        let o = run(&to_out, ROOMY, None);
+        count(&o);
+        assert_eq!(said_low(&o), 0);
+        assert_extracted(&out, &sample_files());
+        assert_eq!(fs::read(out.join("mine.txt")).unwrap(), b"mine");
+        no_leftovers(&out);
+        assert!(!arc.exists() && !marker.exists());
+    }
+}
+
+/// Space runs low partway through a block: nothing is freed before that, then
+/// all that was read so far, then the rest as it is read. What is before the
+/// block stays, so that a rerun can open the file and name it.
+#[test]
+fn space_running_low_inside_a_block_frees_it_from_there_on() {
+    let t = tempfile::tempdir().unwrap();
+    let arc = t.path().join("data1.doi");
+    let marker = t.path().join("data1.doi.unrepack-consumed");
+    write_archive(&arc, "storing", &sample_files(), false);
+    let before = fs::read(&arc).unwrap();
+    let out = t.path().join("out");
+    let args: Vec<&std::ffi::OsStr> = vec![
+        "extract".as_ref(),
+        arc.as_os_str(),
+        "-o".as_ref(),
+        out.as_os_str(),
+        "--yes".as_ref(),
+        "--free-as-read".as_ref(),
+    ];
+    // A stored block is read and written 1 MiB at a time: low once the second
+    // MiB is written.
+    let low = format!("{LOW}@{}", 4 << 20);
+    let total: usize = sample_files().iter().map(|f| f.data.len()).sum();
+    for (bytes, freed) in [(1 << 20, 0..0), (2 << 20, 1..2), (total, 1..3)] {
+        let _ = fs::remove_dir_all(&out);
+        let _ = fs::remove_file(&marker);
+        fs::write(&arc, &before).unwrap();
+        let o = run(&args, &low, Some(&format!("bytes:{bytes}")));
+        assert_freed(&arc, &before, freed.clone());
+        assert_eq!(said_low(&o), usize::from(!freed.is_empty()), "{bytes}");
+        assert_eq!(marker.exists(), !freed.is_empty(), "{bytes}");
+    }
+    let o = run(&args, ROOMY, None);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("Download data1.doi again"), "{err}");
+    fs::write(&arc, &before).unwrap();
+    let o = run(&args, &low, None);
+    ok(&o);
+    assert_eq!(said_low(&o), 1);
+    assert_extracted(&out, &sample_files());
+    no_leftovers(&out);
+    assert!(!arc.exists() && !marker.exists());
 }
 
 /// The run stops after the block's bytes were freed as they were read: the
@@ -815,12 +972,12 @@ fn a_block_freed_as_read_when_the_run_stopped_needs_a_fresh_copy() {
     ];
     // The whole block is read, so freed, before its last bytes are written.
     let total: usize = sample_files().iter().map(|f| f.data.len()).sum();
-    let o = crash_then_rerun(&args, &format!("bytes:{total}"));
+    let o = crash_then_rerun(&args, LOW, &format!("bytes:{total}"));
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("Download data1.doi again"), "{err}");
     write_archive(&arc, "storing", &sample_files(), false);
-    ok(&unrepack(&args));
+    ok(&run(&args, LOW, None));
     assert_extracted(&out, &sample_files());
     no_leftovers(&out);
     assert!(!arc.exists());
@@ -843,7 +1000,7 @@ fn freed_per_block_a_crash_inside_the_block_loses_nothing() {
         "--free-per-block".as_ref(),
     ];
     let total: usize = sample_files().iter().map(|f| f.data.len()).sum();
-    ok(&crash_then_rerun(&args, &format!("bytes:{total}")));
+    ok(&crash_then_rerun(&args, ROOMY, &format!("bytes:{total}")));
     assert_extracted(&out, &sample_files());
     no_leftovers(&out);
     assert!(!arc.exists());
@@ -892,8 +1049,71 @@ fn a_rerun_another_way_is_refused() {
 /// and the rest continue, with no fresh copy needed.
 #[test]
 fn a_zip_freed_as_read_continues_after_a_crash() {
+    let files = six_files();
+    for reserve in [ROOMY, LOW] {
+        let t = tempfile::tempdir().unwrap();
+        let dl = t.path().join("download");
+        fs::create_dir_all(&dl).unwrap();
+        let zip = dl.join("game.zip");
+        zip_of(&files, &zip);
+        let out = t.path().join("out");
+        let run = |crash: Option<&str>| {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_unrepack"));
+            c.arg("extract").arg(&dl).arg("-o").arg(&out);
+            c.args(["--yes", "--free-as-read"]);
+            c.env("UNREPACK_TEST_RESERVE", reserve);
+            if let Some(x) = crash {
+                c.env("UNREPACK_TEST_CRASH", x);
+            }
+            c.output().unwrap()
+        };
+        assert!(!run(Some("block:4")).status.success());
+        let o = run(None);
+        ok(&o);
+        // Once per data file, not once per entry.
+        assert_eq!(said_low(&o), usize::from(reserve == LOW));
+        assert_extracted(&out, &files);
+        no_leftovers(&out);
+        assert!(!zip.exists());
+    }
+}
+
+/// With room to spare, only the entry being decoded is held back: those done
+/// are freed, also the ones a fresh copy brings back.
+#[test]
+fn finished_blocks_are_freed_while_the_current_one_is_whole() {
+    let files = six_files();
+    let t = tempfile::tempdir().unwrap();
+    let zip = t.path().join("game.zip");
+    zip_of(&files, &zip);
+    let before = fs::read(&zip).unwrap();
+    let out = t.path().join("out");
+    let args: Vec<&std::ffi::OsStr> = vec![
+        "extract".as_ref(),
+        zip.as_os_str(),
+        "-o".as_ref(),
+        out.as_os_str(),
+        "--yes".as_ref(),
+        "--free-as-read".as_ref(),
+    ];
+    // In the fourth entry of 1.5 MiB: the first three end in the fifth MiB.
+    run(&args, ROOMY, Some("bytes:5000000"));
+    assert_freed(&zip, &before, 1..4);
+    assert!(t.path().join("game.zip.unrepack-consumed").exists());
+    fs::write(&zip, &before).unwrap();
+    let o = run(&args, ROOMY, Some("bytes:1"));
+    assert_eq!(said_low(&o), 0);
+    assert_freed(&zip, &before, 1..4);
+    ok(&run(&args, ROOMY, None));
+    assert_extracted(&out, &files);
+    no_leftovers(&out);
+    assert!(!zip.exists());
+}
+
+/// Six files of 1.5 MiB that don't compress.
+fn six_files() -> Vec<File> {
     const NAMES: [&str; 6] = ["f0.bin", "f1.bin", "f2.bin", "f3.bin", "f4.bin", "f5.bin"];
-    let files: Vec<File> = NAMES
+    NAMES
         .iter()
         .enumerate()
         .map(|(k, name)| {
@@ -912,25 +1132,5 @@ fn a_zip_freed_as_read_continues_after_a_crash() {
                 data,
             }
         })
-        .collect();
-    let t = tempfile::tempdir().unwrap();
-    let dl = t.path().join("download");
-    fs::create_dir_all(&dl).unwrap();
-    let zip = dl.join("game.zip");
-    zip_of(&files, &zip);
-    let out = t.path().join("out");
-    let run = |crash: Option<&str>| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_unrepack"));
-        c.arg("extract").arg(&dl).arg("-o").arg(&out);
-        c.args(["--yes", "--free-as-read"]);
-        if let Some(x) = crash {
-            c.env("UNREPACK_TEST_CRASH", x);
-        }
-        c.output().unwrap()
-    };
-    assert!(!run(Some("block:4")).status.success());
-    ok(&run(None));
-    assert_extracted(&out, &files);
-    no_leftovers(&out);
-    assert!(!zip.exists());
+        .collect()
 }

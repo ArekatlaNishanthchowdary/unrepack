@@ -40,7 +40,7 @@
 
 unrepack is a free, open-source app and command line tool for Windows. It extracts the data files of game repacks built on FreeArc, such as DODI and FitGirl repacks, straight into a game folder. It checks every file's CRC as it goes. It does not run the installer, so there is no installer UI, registry editing or redistributable setup. When the installer does more than unpack, such as rebuilding game files from pieces afterwards, unrepack reads those steps from the installer's script and follows them (see [Setup's install steps](#setups-install-steps)). Games that come as plain ZIP files work too (see [Zipped games](#zipped-games)).
 
-A repack's installer needs room for the repack **and** the whole game at once. Crusader Kings III [DODI Repack] is 6.05 GB packed and 19.87 GB installed, so it needs about 26 GB of disk. With `--free-as-read`, unrepack needs 13.94 GB. It gives each data file's bytes back to the disk as soon as they are decoded, so the space the repack frees holds the game files that follow.
+A repack's installer needs room for the repack **and** the whole game at once. Crusader Kings III [DODI Repack] is 6.05 GB packed and 19.87 GB installed, so it needs about 26 GB of disk. With `--free-as-read`, unrepack needs 13.94 GB. It gives each data file's bytes back to the disk as they are decoded, so the space the repack frees holds the game files that follow. While the disk has room to spare, it keeps the block being decoded whole, so that a stopped run can go on from it.
 
 ## Usage
 
@@ -118,7 +118,7 @@ The repack's own decoders are needed too: `cls-*.dll` plug-ins, their `cls-*_x64
 | `--log <file>` | Also write every message, and a progress line every 5 s, to a file |
 | `--check` | Plan only: say whether it fits, change nothing |
 | `--delete-each` | Delete each data file once all of it is extracted |
-| `--free-as-read` | Free each data file's bytes as they are decoded. A crash partway through a block loses that data file's freed part (see [When a run stops](#when-a-run-stops)) |
+| `--free-as-read` | Free each data file's bytes as they are decoded. The block being decoded is kept whole until space runs low; a crash after that loses that data file's freed part (see [When a run stops](#when-a-run-stops)) |
 | `--free-per-block` | Free a block's bytes only once its files are on disk. A crash loses nothing, but a data file that is one block frees nothing until it is done |
 | `--verify` | Decode everything once, checking every CRC, before writing anything. On by default when freeing or deleting; doubles the time |
 | `--no-verify` | Skip that pass even when freeing or deleting. Removes the safety net |
@@ -133,7 +133,7 @@ Measured by `--check` on Crusader Kings III [DODI Repack] (6.05 GB packed, 19.87
 | Default | 19.99 GB | Continues; the repack is kept |
 | `--delete-each` | 19.49 GB | Continues; each data file is deleted only once it is fully extracted |
 | `--free-per-block` | 19.49 GB | Continues; nothing is freed before it is on disk. Each of this repack's data files is one block, so it needs what `--delete-each` does |
-| `--free-as-read` | 13.94 GB | Continues, unless it stopped inside a block: then that data file has to be downloaded again |
+| `--free-as-read` | 13.94 GB | Continues, unless space ran low and it stopped inside a block: then that data file has to be downloaded again |
 
 The `--check` figures come before any decoding. They assume the freed input keeps pace with the output, and they leave out the decoders' temp files. The verify pass measures both and checks the space again before anything is freed.
 
@@ -150,7 +150,11 @@ The output folder keeps a small journal, `.unrepack-resume`, of what is on disk;
 
 It continues block by block. A FreeArc data file is one or a few solid blocks, and the repack's decoders can't start partway into one, so the block that was being decoded is decoded again from its start. Most DODI data files are a single block, so their progress restarts from the beginning of that data file; data files already done are skipped. ZIP entries are one block each.
 
-With `--free-as-read`, the block being read when the run stopped may already be partly freed, and then nothing can decode it. The rerun says which data file that is. Download it again, put it in place of the old one, and run the same command: the blocks of it already extracted are skipped, and the other data files were never touched. If losing that file isn't acceptable, use `--free-per-block`: it frees a block only once its files are on disk, at the cost of more space while a block is decoded.
+What the stopped run wrote of unfinished blocks is deleted and written again. The space check counts that space as free, and `--check` says how much it is.
+
+With `--free-as-read`, a block is freed once its files are on disk, and the block being decoded is kept whole while there is room. Space is low when less is free than 2 GiB plus what the decoders' temp files took in the verify pass. From then on, the rest of that block is freed as it is read, and unrepack says `space is low: freeing <data file> as it is read from here on`. On a disk with little room to spare that can be from the start.
+
+If the run stops inside a block after that line, part of the block is gone and nothing can decode it. The rerun says which data file that is. Download it again, put it in place of the old one, and run the same command: the blocks of it already extracted are skipped, and the other data files are fine. If losing that file isn't acceptable, use `--free-per-block`: it frees a block only once its files are on disk, at the cost of more space while a block is decoded.
 
 When Setup.exe has install steps (see [Setup's install steps](#setups-install-steps)), a run that stopped during an unpack goes on from its last block, and finished steps are skipped. One that stopped while one of Setup's commands was running is refused, since a command cut off halfway can't be known to be safe to run again: extract into an empty folder again. Without `--free-as-read`, `--free-per-block` or `--delete-each` the repack is unchanged; with one, the refusal names the data files already freed or deleted, which have to be downloaded again first. This has worked on a real repack: a Phantom Blade Zero run with `--free-as-read` stopped after its second data file, because another program still had that file open when unrepack went to delete it. The same command then finished the install, and every file matched FitGirl's MD5 list. Since 0.3.1 unrepack waits up to 2 minutes for such a file.
 
@@ -167,7 +171,7 @@ unrepack extract "D:\Downloads\Game" -o "D:\Games\Game"     # every .zip in the 
 
 A folder counts as zipped only when it holds no repack data files, so a crack's ZIP inside a repack folder is left alone. A `Setup.exe` next to a ZIP is ignored. Stored and deflate entries work, which is what 7-Zip, WinRAR and Windows write by default, including ZIP64 archives over 4 GB. Password-protected ZIPs, other ZIP methods (`bzip2`, `lzma`, `zstd`, Deflate64), ZIPs split into parts, self-extracting `.exe` files, 7z and RAR are refused before anything changes; [HatchZip](https://github.com/xevrion/hatchzip), which this part's ZIP index reading follows, extracts all of those while freeing the archive too.
 
-Tested on a 5.84 GiB ZIP64 that 7-Zip made of a game's audio folder (5,827 files, most under 1 MB, deflate): with `--free-as-read` the plan needed 53 MB instead of 6.32 GB, and the run, check pass included, took 66 s. Every file matched the original by SHA-256, and the ZIP was gone at the end. Keeping the ZIP, or with `--delete-each`, the same extraction takes 20 to 40 s; before 0.2.1 it took 40 to 70 s, because every file was forced to disk as it was written. Now that only happens with `--free-as-read`, where the input is already gone; `--delete-each` forces a data file's output to disk in one pass before deleting it.
+Tested on a 5.84 GiB ZIP64 that 7-Zip made of a game's audio folder (5,827 files, most under 1 MB, deflate): with `--free-as-read` the plan needed 53 MB instead of 6.32 GB, and the run, check pass included, took 66 s. Every file matched the original by SHA-256, and the ZIP was gone at the end. Keeping the ZIP, or with `--delete-each`, the same extraction takes 20 to 40 s; before 0.2.1 it took 40 to 70 s, because every file was forced to disk as it was written. Now that only happens with `--free-as-read`, where each block's input goes as soon as its files are written; `--delete-each` forces a data file's output to disk in one pass before deleting it.
 
 ## Status
 
@@ -195,7 +199,7 @@ Freeing the repack while reading it gave the same files as keeping it. Against F
 | ZIP archives, stored and deflate, ZIP64 | Works |
 | Encrypted or split ZIPs, other ZIP methods, 7z, RAR | Refused before anything changes |
 | Other built-ins (`ppmd`, `rep`, `exe`, `lzma2`, …) that the repack's `arc.ini` has no decoder for, `4x4` around a CLS plug-in | Refused before anything changes |
-| Resume after a crash | Works, block by block; a block being freed as it was read needs its data file again |
+| Resume after a crash | Works, block by block; a block that was being freed as it was read, because space ran low, needs its data file again |
 | Setup's install steps: tool archives, data file order, rebuild commands, `.ini` edits, deletes | Works, for Inno Setup 5.5 installers |
 | Registry entries, redistributables, steps behind a wizard checkbox | Not done |
 
@@ -215,7 +219,7 @@ Freeing the repack while reading it gave the same files as keeping it. Against F
 - **Built-in decoders don't trust the stream.** Where FreeArc's C code trusts sizes read from the data, the ports refuse bad ones.
 - **Decoders stay in their folder.** An `arc.ini` entry that names a program outside the decoders folder is refused.
 
-What it can't protect against: with `--free-as-read`, a crash, a power cut, or a decoder failure inside a block whose bytes are already partly freed loses that data file, which then has to be downloaded again. That includes a decoder's own temp file hitting a full disk, which the measured check above is the only guard against. Use `--free-per-block` or `--delete-each`, or keep the repack, when it can't be downloaded again.
+What it can't protect against: with `--free-as-read`, once space has run low, a crash, a power cut, or a decoder failure inside a block whose bytes are already partly freed loses that data file, which then has to be downloaded again. That includes a decoder's own temp file hitting a full disk, which the measured check above is the only guard against. Use `--free-per-block` or `--delete-each`, or keep the repack, when it can't be downloaded again.
 
 ## How it works
 
@@ -225,7 +229,7 @@ A FreeArc data file is a series of solid blocks, each packed by a chain of metho
 - **External decoders** from `arc.ini` run as processes in the work folder.
 - **`4x4`**, **`delta`**, **`dispack070`**, **`tor`** and **`lzma`** run as threads inside unrepack. `delta`, `dispack070` and `tor` are Rust ports of FreeArc 0.67's decoders, and the tables of the first two match the repack's own `unarc.dll` byte for byte. `lzma` is FreeArc's raw LZMA stream, with its settings taken from the method string.
 
-The last stage's output is cut into files, and each file's CRC is checked. With `--free-as-read`, unrepack zeroes the parts of the data file it has read as a sparse range (`FSCTL_SET_ZERO_DATA`), so NTFS gives that space back while the file keeps its size and offsets. With `--free-per-block`, it zeroes a block's range only after the journal records the block as on disk. Once a data file is fully read, it is deleted.
+The last stage's output is cut into files, and each file's CRC is checked. With `--free-as-read`, unrepack zeroes the blocks of the data file that are on disk as a sparse range (`FSCTL_SET_ZERO_DATA`), so NTFS gives that space back while the file keeps its size and offsets. When space is low, it does the same to the part of the current block it has read. With `--free-per-block`, it zeroes a block's range only after the journal records the block as on disk. Once a data file is fully read, it is deleted.
 
 ## Build and test
 

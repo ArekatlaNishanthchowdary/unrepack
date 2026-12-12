@@ -371,7 +371,8 @@ pub mod tests {
     }
 
     /// 300 entries of 200 KB, each smaller than the 1 MiB punch unit: freeing
-    /// must still give back nearly the whole archive as it goes.
+    /// must still give back nearly the whole archive as it goes, with space
+    /// low or not.
     #[test]
     fn small_entries_are_freed_and_extract() {
         let data: Vec<Vec<u8>> = (0..300u32)
@@ -388,9 +389,15 @@ pub mod tests {
             .enumerate()
             .map(|(i, (n, d))| item(n, d, i % 2 == 0))
             .collect();
+        for temp in [0, u64::MAX] {
+            small_entries(&items, &names, &data, temp);
+        }
+    }
+
+    fn small_entries(items: &[Item], names: &[String], data: &[Vec<u8>], temp: u64) {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("game.zip");
-        std::fs::write(&p, build(&items, false)).unwrap();
+        std::fs::write(&p, build(items, false)).unwrap();
         let a = open(&p).unwrap();
         let dec = crate::extract::Decoders {
             dir: Err("none".into()),
@@ -406,15 +413,15 @@ pub mod tests {
             .unwrap();
         crate::win::set_sparse(&file).unwrap();
         let mut p_ = crate::extract::Progress::new(a.unpacked());
-        let mut freed = a.blocks[0].start;
+        let free = crate::extract::Freeing::new(&file, &p, dir.path(), a.blocks[0].start, temp);
+        let free = std::sync::Arc::new(free.unwrap());
         for b in &a.blocks {
-            crate::extract::block(&p, &file, b, &dec, Some(&out), Some(&mut freed), &mut p_)
-                .unwrap();
+            crate::extract::block(&p, &file, b, &dec, Some(&out), Some(&free), &mut p_).unwrap();
         }
-        drop(file);
+        drop((file, free));
         let left = crate::win::allocated(&p).unwrap();
         assert!(left < 2 << 20, "{left} of {} bytes still allocated", a.len);
-        for (n, d) in names.iter().zip(&data) {
+        for (n, d) in names.iter().zip(data) {
             assert_eq!(&std::fs::read(out.join(n)).unwrap(), d, "{n}");
         }
     }

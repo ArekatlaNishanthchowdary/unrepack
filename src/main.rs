@@ -55,9 +55,10 @@ Options:
   --log <file>      also write every message and a progress line every 5 s to <file>
   --check           plan only: say whether it fits, change nothing
   --delete-each     delete each data file once all of it is extracted
-  --free-as-read    free each data file's bytes as they are decoded: the least space. A
-                    crash partway through a block loses that data file's freed part; a
-                    rerun finishes the rest and asks for that one file again
+  --free-as-read    free each data file's bytes as they are decoded: the least space. The
+                    block being decoded is kept whole until space runs low. A crash after
+                    that loses that data file's freed part; a rerun finishes the rest and
+                    asks for that one file again
   --free-per-block  free a block's bytes only once its files are on disk: a crash loses
                     nothing, but a data file that is one block (most DODI repacks) frees
                     nothing until it is done, like --delete-each
@@ -1147,9 +1148,9 @@ fn extract_cmd(a: Args) -> Result<()> {
         }
         jobs.push((f.clone(), arc));
     }
-    // With --free-as-read, blocks after the last checkpoint were freed as
-    // they were read: one whose files are all on disk is done, and one that
-    // is partly freed can't be decoded again, short of a fresh copy.
+    // With --free-as-read, blocks after the last checkpoint may be freed:
+    // one whose files are all on disk is done, and one that is partly freed
+    // can't be decoded again, short of a fresh copy.
     if let Some(j) = prior.as_mut()
         && j.header.mode == Mode::FreeAsRead
     {
@@ -1171,6 +1172,12 @@ fn extract_cmd(a: Args) -> Result<()> {
                          command: it goes on from there. The other data files are fine."
                     );
                 }
+                break;
+            }
+            // The stopped run got no further than this data file. A later one
+            // only looks done if it shares files with those before it, which
+            // may be written again now.
+            if !j.complete(i) {
                 break;
             }
         }
@@ -1394,7 +1401,14 @@ fn extract_cmd(a: Args) -> Result<()> {
     let total_out: u64 = rest.iter().map(|(_, a)| a.unpacked()).sum();
     let total_in: u64 = rest.iter().map(|(_, a)| a.len).sum();
     let need = space_needed(&rest, mode);
-    let free = win::free_space(&out)?;
+    // What the stopped run wrote of the data file it was in, past its last
+    // done block, is deleted and written again, so its space counts as free.
+    let redo = prior
+        .as_ref()
+        .and_then(|j| (0..rest.len()).find(|&i| !j.complete(i)))
+        .map_or(Vec::new(), |i| extract::leftovers(&out, &rest[i].1.blocks));
+    let reused: u64 = redo.iter().map(|(_, n)| n).sum();
+    let free = win::free_space(&out)? + reused;
     say!(
         "{} data file(s), {} packed, {} to write; free {}, needed {}{}",
         jobs.len(),
@@ -1409,6 +1423,13 @@ fn extract_cmd(a: Args) -> Result<()> {
             Mode::Keep => "",
         }
     );
+    if reused > 0 {
+        say!(
+            "{} of what counts as free is files the stopped run left unfinished, which are deleted \
+             and written again",
+            human(reused)
+        );
+    }
     if mode == Mode::Keep
         && prior.is_none()
         && steps
@@ -1443,9 +1464,11 @@ fn extract_cmd(a: Args) -> Result<()> {
     if mode.removes() && !a.yes {
         let q = match mode {
             Mode::FreeAsRead => {
-                "This frees the repack's bytes as they are read. If the run stops partway through a \
-                 block (a crash or power cut), that data file's freed part is gone: running the same \
-                 command again finishes everything else and asks you to download that one file again."
+                "This frees each block of the repack once its files are on disk, and as it is read \
+                 once space runs low. If the run stops partway through a block after that (a crash or \
+                 power cut), that data file's freed part is gone: running the same command again \
+                 finishes everything else and asks you to download that one file again. If space \
+                 never ran low, it goes on from there."
             }
             Mode::FreePerBlock => {
                 "This frees each block of the repack once its files are on disk. If the run stops, \
@@ -1503,6 +1526,7 @@ fn extract_cmd(a: Args) -> Result<()> {
         }
     }
 
+    let mut temp_peak = 0;
     if a.verify && total_out > 0 {
         let mut p = Progress::new(total_out);
         let temp = extract::FolderPeak::start(dec.work.clone());
@@ -1522,6 +1546,7 @@ fn extract_cmd(a: Args) -> Result<()> {
             }
         }
         let temp = temp.finish();
+        temp_peak = temp;
         note!("every file's CRC matches");
         // The plan above was an estimate; the verify pass measured the two
         // things it couldn't know, so check again before anything changes.
@@ -1537,7 +1562,7 @@ fn extract_cmd(a: Args) -> Result<()> {
             need
         };
         let measured = base + temp;
-        let free_now = win::free_space(&out)?;
+        let free_now = win::free_space(&out)? + reused;
         say!(
             "measured: decoder temp files peaked at {}, output ran at most {} ahead of the input; needs {}, free {}",
             human(temp),
@@ -1572,6 +1597,8 @@ fn extract_cmd(a: Args) -> Result<()> {
             },
         )?,
     };
+    journal.temp = temp_peak;
+    journal.leftovers = redo.into_iter().map(|(p, _)| p).collect();
     let mut p = Progress::new(total_out);
     if let (Some(steps), Some(pl)) = (&steps, &places) {
         // What Setup installs into the game folder itself: FitGirl's hash
