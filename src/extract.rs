@@ -4,8 +4,9 @@
 //! A stopped run picks up at the first block not yet on disk (see
 //! `resume`): a block is decoded whole, since the decoders can't start
 //! partway into one. So freeing a block's bytes as they are read means a
-//! crash inside it loses that block for good; `Mode::FreePerBlock` frees
-//! them only once the block is on disk. A verify pass (decode everything,
+//! crash inside it loses that block for good: `Mode::FreeAsRead` does it
+//! only once disk space runs low (see `Freeing`), `Mode::FreePerBlock` never
+//! before the block is on disk. A verify pass (decode everything,
 //! check every CRC, write nothing) runs first by default when anything is
 //! freed or deleted, and a marker file next to a partly freed data file
 //! keeps anything but a rerun of the same extraction away from it.
@@ -14,8 +15,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,11 @@ use crate::win;
 /// per call, and the decoder holds its own buffers anyway.
 pub const PUNCH_STEP: u64 = 64 << 20;
 const PART: &str = ".unrepack-part";
+/// With --free-as-read, the block being decoded is kept whole while this much
+/// is free, on top of the decoders' temp files as the verify pass measured.
+// ponytail: a guess at what is used up between two looks at the disk. Past it
+// the writer frees on a full disk, but a decoder's temp file just fails.
+const LOW_SPACE: u64 = 2 << 30;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stage {
@@ -250,8 +256,11 @@ impl External {
             get("header") == Some("0"),
             "arc.ini method '{name}' doesn't set header = 0; not supported"
         );
+        // {compressor} is the method's own name: one section can serve several
+        // programs (DODI's oo2reck, oo2recm, oo2recs).
         let sub = |s: &str| {
-            s.replace("$$arcpackedfile$$", "packed")
+            s.replace("{compressor}", name)
+                .replace("$$arcpackedfile$$", "packed")
                 .replace("$$arcdatafile$$", "data")
         };
         let options = params.replace(':', " ");
@@ -643,14 +652,158 @@ fn needs_admin(dll: &Path) -> bool {
         .any(|p| fs::read(p).is_ok_and(|b| b.windows(7).any(|w| w == b"Global\\")))
 }
 
+/// Frees one data file's packed bytes, front to back. With --free-as-read the
+/// thread reading a block and the one writing its files share it: the block's
+/// bytes are held back until space runs low, so that until then a stopped run
+/// can decode it again.
+pub struct Freeing {
+    file: File,
+    data: PathBuf,
+    out: PathBuf,
+    /// Space is low when less than this is free.
+    reserve: u64,
+    /// Everything before this is really freed, and whether this run has
+    /// written the marker.
+    freed: Mutex<(u64, bool)>,
+    /// The decoders were handed everything before this.
+    read: AtomicU64,
+    /// Space ran low in the block being decoded: the rest of it is freed as
+    /// it is read.
+    low: AtomicBool,
+    said: AtomicBool,
+    /// Bytes read and written, for a look at the disk every `step` of them
+    /// once there are `after`.
+    moved: AtomicU64,
+    step: u64,
+    after: u64,
+}
+
+impl Freeing {
+    /// `start` is the first block's: what is before it stays. `temp` is the
+    /// most the decoders' temp files took.
+    pub fn new(file: &File, data: &Path, out: &Path, start: u64, temp: u64) -> io::Result<Freeing> {
+        // For the tests: UNREPACK_TEST_RESERVE=<bytes>[@<n>] sets the reserve,
+        // from `n` bytes read and written on, and looks at every read and write.
+        let test = std::env::var("UNREPACK_TEST_RESERVE").ok().and_then(|v| {
+            let (r, n) = v.split_once('@').unwrap_or((&v, "0"));
+            Some((r.parse().ok()?, 1, n.parse().ok()?))
+        });
+        let (reserve, step, after) =
+            test.unwrap_or((LOW_SPACE.saturating_add(temp), PUNCH_STEP, 0));
+        Ok(Freeing {
+            file: file.try_clone()?,
+            data: data.into(),
+            out: out.into(),
+            reserve,
+            freed: Mutex::new((start, false)),
+            read: AtomicU64::new(start),
+            low: AtomicBool::new(false),
+            said: AtomicBool::new(false),
+            moved: AtomicU64::new(0),
+            step,
+            after,
+        })
+    }
+
+    /// Frees what is left before `upto`; whether that was anything. The
+    /// marker is on disk before the first byte goes. A disk too full for that
+    /// frees nothing, and the next call tries again.
+    fn free(&self, upto: u64) -> io::Result<bool> {
+        let mut state = self.freed.lock().unwrap();
+        let (freed, marked) = &mut *state;
+        let to = upto / win::UNIT * win::UNIT;
+        if freed.next_multiple_of(win::UNIT) >= to {
+            return Ok(false);
+        }
+        let res = (|| {
+            if !*marked {
+                let mut m = File::create(marker(&self.data))?;
+                m.write_all(
+                    b"unrepack started freeing this data file; only a rerun of that extraction can use it.\n",
+                )?;
+                m.sync_all()?;
+                *marked = true;
+            }
+            win::punch(&self.file, *freed, to)
+        })();
+        match res {
+            Ok(()) => {
+                *freed = to;
+                Ok(true)
+            }
+            Err(e) if win::is_disk_full(&e) => Ok(false),
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                format!("freeing {}: {e}", self.data.display()),
+            )),
+        }
+    }
+
+    /// A block starting at `at` is next: held back, unless space is low now.
+    fn start(&self, at: u64) {
+        self.read.store(at, Ordering::SeqCst);
+        self.low.store(false, Ordering::SeqCst);
+        self.look();
+    }
+
+    fn look(&self) {
+        if self.moved.load(Ordering::SeqCst) >= self.after
+            && win::free_space(&self.out).map_or(true, |f| f < self.reserve)
+        {
+            self.set_low();
+        }
+    }
+
+    fn set_low(&self) {
+        // unrepack-gui looks for this line, so it comes before any freeing.
+        if !self.said.swap(true, Ordering::SeqCst) {
+            note!(
+                "space is low: freeing {} as it is read from here on",
+                self.data.file_name().unwrap_or_default().display()
+            );
+        }
+        self.low.store(true, Ordering::SeqCst);
+    }
+
+    /// `n` more bytes were read or written. Both sides count: a decoder can
+    /// write for long without reading, or read into a temp file.
+    fn moved(&self, n: u64) -> io::Result<()> {
+        let was = self.moved.fetch_add(n, Ordering::SeqCst);
+        if !self.low.load(Ordering::SeqCst) && was / self.step < (was + n) / self.step {
+            self.look();
+            if self.low.load(Ordering::SeqCst) {
+                self.free(self.read.load(Ordering::SeqCst))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The reader handed on `n` bytes, up to `pos`, of a block ending at `end`.
+    fn took(&self, n: u64, pos: u64, end: u64) -> io::Result<()> {
+        self.read.store(pos, Ordering::SeqCst);
+        self.moved(n)?;
+        if self.low.load(Ordering::SeqCst)
+            && (pos == end || pos.saturating_sub(self.freed.lock().unwrap().0) >= PUNCH_STEP)
+        {
+            self.free(pos)?;
+        }
+        Ok(())
+    }
+
+    /// The disk is full: frees all that was read; whether that was anything.
+    fn disk_full(&self) -> io::Result<bool> {
+        self.set_low();
+        self.free(self.read.load(Ordering::SeqCst))
+    }
+}
+
 /// Reads one block's packed bytes in order, freeing them behind itself when
-/// `punch` is on.
+/// `free` is there and space is low.
 struct BlockReader {
     file: File,
     pos: u64,
     end: u64,
-    punch: bool,
-    punched: u64,
+    free: Option<Arc<Freeing>>,
     /// Packed bytes handed to the decoders, over the whole run.
     consumed: Arc<AtomicU64>,
 }
@@ -672,9 +825,8 @@ impl Read for BlockReader {
         self.pos += n as u64;
         self.consumed.fetch_add(n as u64, Ordering::Relaxed);
         // Bytes handed on are the decoder's now: it reads forward only.
-        if self.punch && (self.pos - self.punched >= PUNCH_STEP || self.pos == self.end) {
-            win::punch(&self.file, self.punched, self.pos)?;
-            self.punched = self.pos / win::UNIT * win::UNIT;
+        if let Some(fr) = &self.free {
+            fr.took(n as u64, self.pos, self.end)?;
         }
         Ok(n)
     }
@@ -862,7 +1014,7 @@ impl Progress {
             start: Instant::now(),
         }
     }
-    fn add(&mut self, n: u64, what: &str) {
+    pub fn add(&mut self, n: u64, what: &str) {
         self.done += n;
         let lead = self
             .done
@@ -928,14 +1080,25 @@ pub fn human(b: u64) -> String {
 
 /// Writes all of `buf`, waiting while the disk is full instead of failing:
 /// once bytes are freed there is no going back, so running out of space must
-/// pause the run, not end it.
-fn write_patiently(f: &mut File, mut buf: &[u8], path: &Path) -> io::Result<()> {
+/// pause the run, not end it. Packed bytes held back by `free` go first: the
+/// reader can't free them while it waits for the decoder, which waits for us.
+fn write_patiently(
+    f: &mut impl Write,
+    mut buf: &[u8],
+    path: &Path,
+    free: Option<&Freeing>,
+) -> io::Result<()> {
     let mut warned = false;
     while !buf.is_empty() {
         match f.write(buf) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => buf = &buf[n..],
             Err(e) if win::is_disk_full(&e) => {
+                if let Some(fr) = free
+                    && fr.disk_full()?
+                {
+                    continue;
+                }
                 if !warned {
                     note!(
                         "the disk is full while writing {}. Free some space; the run waits and \
@@ -953,17 +1116,18 @@ fn write_patiently(f: &mut File, mut buf: &[u8], path: &Path) -> io::Result<()> 
 }
 
 /// Decodes one block. With `out` set, writes its entries there; without,
-/// only checks every CRC. `punch` frees the packed bytes as they are read,
-/// from its value on: blocks go front to back and nothing before the current
-/// one is read again, so the gap before a block and the end of the last one
-/// go too (else a ZIP of files under 1 MiB, one block each, frees nothing).
+/// only checks every CRC. `free` frees the packed bytes once the block is on
+/// disk, or as they are read when space is low: blocks go front to back and
+/// nothing before the current one is read again, so the gap before a block and
+/// the end of the last one go too (else a ZIP of files under 1 MiB, one block
+/// each, frees nothing).
 pub fn block(
     data: &Path,
     file: &File,
     block: &Block,
     dec: &Decoders,
     out: Option<&Path>,
-    punch: Option<&mut u64>,
+    free: Option<&Arc<Freeing>>,
     progress: &mut Progress,
 ) -> Result<()> {
     if let Some(out) = out {
@@ -984,24 +1148,30 @@ pub fn block(
     use std::io::Seek;
     f.seek(io::SeekFrom::Start(block.start))?;
     let end = block.start + block.packed;
+    if let Some(fr) = free {
+        fr.start(block.start);
+    }
     let reader = BlockReader {
         file: f,
         pos: block.start,
         end,
-        punch: punch.is_some(),
-        punched: punch
-            .as_deref()
-            .map_or(block.start, |&w| w.min(block.start)),
+        free: free.cloned(),
         consumed: progress.consumed.clone(),
     };
     let mut chain = Chain::start(reader, &block.method, dec)?;
-    let result = entries(&mut chain.out, block, out, progress, data, punch.is_some());
+    let result = entries(
+        &mut chain.out,
+        block,
+        out,
+        progress,
+        data,
+        free.map(|f| &**f),
+    );
     match result {
         Ok(()) => {
             chain.finish()?;
-            // The reader freed up to here, rounded down, on its last read.
-            if let Some(w) = punch {
-                *w = (*w).max(end / win::UNIT * win::UNIT);
+            if let Some(fr) = free {
+                fr.free(end)?;
             }
             Ok(())
         }
@@ -1010,6 +1180,34 @@ pub fn block(
             Err(e)
         }
     }
+}
+
+/// What a file is called until it is whole.
+fn part(target: &Path) -> PathBuf {
+    let mut s = target.as_os_str().to_owned();
+    s.push(PART);
+    PathBuf::from(s)
+}
+
+/// The files in `out` that decoding `blocks` writes again, whole or partly
+/// written, each with the disk space it takes.
+pub fn leftovers(out: &Path, blocks: &[Block]) -> Vec<(PathBuf, u64)> {
+    let mut seen = std::collections::HashSet::new();
+    blocks
+        .iter()
+        .flat_map(|b| &b.entries)
+        .filter(|e| !e.is_dir)
+        .flat_map(|e| {
+            let t = out.join(&e.path);
+            [part(&t), t]
+        })
+        .filter(|p| seen.insert(p.to_string_lossy().to_lowercase()))
+        .filter_map(|p| {
+            let m = fs::symlink_metadata(&p).ok().filter(|m| m.is_file())?;
+            let size = win::allocated(&p).unwrap_or(m.len());
+            Some((p, size))
+        })
+        .collect()
 }
 
 fn create_file(path: &Path) -> Result<File> {
@@ -1038,7 +1236,7 @@ fn entries(
     out: Option<&Path>,
     progress: &mut Progress,
     data: &Path,
-    sync: bool,
+    free: Option<&Freeing>,
 ) -> Result<()> {
     let mut buf = vec![0u8; 1 << 20];
     let what = if out.is_some() {
@@ -1048,11 +1246,7 @@ fn entries(
     };
     for e in block.entries.iter().filter(|e| !e.is_dir) {
         let target = out.map(|o| o.join(&e.path));
-        let part = target.as_ref().map(|t| {
-            let mut s = t.as_os_str().to_owned();
-            s.push(PART);
-            PathBuf::from(s)
-        });
+        let part = target.as_deref().map(part);
         let mut file = part.as_deref().map(create_file).transpose()?;
         let mut crc = block.crc.hasher();
         let mut left = e.size;
@@ -1070,8 +1264,11 @@ fn entries(
             }
             crc.update(&buf[..n]);
             if let (Some(f), Some(p)) = (file.as_mut(), part.as_deref()) {
-                write_patiently(f, &buf[..n], p)
+                write_patiently(f, &buf[..n], p, free)
                     .with_context(|| format!("writing {}", p.display()))?;
+                if let Some(fr) = free {
+                    fr.moved(n as u64)?;
+                }
             }
             left -= n as u64;
             progress.add(n as u64, what);
@@ -1086,11 +1283,11 @@ fn entries(
             e.path.display(),
             e.crc
         );
-        // Flushed per file only while the input is freed as it is read: it
-        // was half the time of a ZIP of 5,827 files. Otherwise the journal's
-        // checkpoints flush them in batches.
+        // Flushed per file only with --free-as-read, which frees a block's
+        // input before the next checkpoint: it was half the time of a ZIP of
+        // 5,827 files. Otherwise the checkpoints flush them in batches.
         if let (Some(f), Some(p), Some(t)) = (file, part, target) {
-            if sync {
+            if free.is_some() {
                 f.sync_all()
                     .with_context(|| format!("flushing {}", p.display()))?;
             }
@@ -1169,8 +1366,8 @@ pub struct Job<'a> {
 
 /// Extracts one data file, from the first block `journal` doesn't have as
 /// done (it is data file number `f` there). With a freeing `mode`, its
-/// bytes are freed, as they are read or once each block is on disk, and
-/// the file is deleted at the end.
+/// bytes are freed, once each block is on disk or as they are read when space
+/// is low; the caller deletes the file.
 pub fn run(
     job: &Job,
     dec: &Decoders,
@@ -1185,28 +1382,42 @@ pub fn run(
         .write(frees)
         .open(job.data)
         .with_context(|| format!("opening {}", job.data.display()))?;
-    if frees {
-        let m = marker(job.data);
-        fs::write(
-            &m,
-            "unrepack started freeing this data file; only a rerun of that extraction can use it.\n",
-        )
-        .with_context(|| format!("writing {}", m.display()))?;
-        win::set_sparse(&file).with_context(|| format!("making {} sparse", job.data.display()))?;
-    }
     let blocks = &job.archive.blocks;
     let skip = journal.as_ref().map_or(0, |(j, f)| j.blocks_done(*f));
     // Blocks are sorted and don't overlap (freearc::open, zip::open).
-    let mut freed = blocks.get(skip).map_or(0, |b| b.start);
+    let end_of = |k: usize| blocks[k].start + blocks[k].packed;
+    let mut freeing = None;
+    if frees && !blocks.is_empty() {
+        win::set_sparse(&file).with_context(|| format!("making {} sparse", job.data.display()))?;
+        let temp = journal.as_ref().map_or(0, |(j, _)| j.temp);
+        let fr = Freeing::new(&file, job.data, out, blocks[0].start, temp)?;
+        // The stopped run may not have got to freeing its last blocks, and a
+        // fresh copy has them all.
+        if skip > 0 {
+            fr.free(end_of(skip.min(blocks.len()) - 1))?;
+        }
+        freeing = Some(Arc::new(fr));
+    }
+    // What the stopped run left of the blocks decoded again: the space plan
+    // counts it as free.
+    if let Some((j, _)) = journal.as_mut() {
+        for p in std::mem::take(&mut j.leftovers) {
+            match fs::remove_file(&p) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("replacing {}", p.display()));
+                }
+                _ => {}
+            }
+        }
+    }
     for (i, b) in blocks.iter().enumerate().skip(skip) {
-        let as_read = mode == Mode::FreeAsRead;
         block(
             job.data,
             &file,
             b,
             dec,
             Some(out),
-            as_read.then_some(&mut freed),
+            freeing.as_ref().filter(|_| mode == Mode::FreeAsRead),
             progress,
         )
         .with_context(|| format!("block '{}' of {}", b.method, job.data.display()))?;
@@ -1220,18 +1431,11 @@ pub fn run(
             let last = i + 1 == blocks.len();
             if let Some(upto) = j.finished(*f, i, files, b.unpacked(), last)?
                 && mode == Mode::FreePerBlock
+                && let Some(fr) = &freeing
             {
-                let end = blocks[upto].start + blocks[upto].packed;
-                win::punch(&file, freed, end)
-                    .with_context(|| format!("freeing {}", job.data.display()))?;
-                freed = freed.max(end / win::UNIT * win::UNIT);
+                fr.free(end_of(upto))?;
             }
         }
-    }
-    if frees {
-        drop(file);
-        fs::remove_file(job.data).with_context(|| format!("deleting {}", job.data.display()))?;
-        let _ = fs::remove_file(marker(job.data));
     }
     Ok(())
 }
@@ -1535,6 +1739,96 @@ mod tests {
         assert_eq!(stages("storing"), vec![Stage::Storing]);
     }
 
+    /// A full disk with packed bytes held back: the writer frees them itself
+    /// instead of waiting for a reader that waits for it, but nothing before
+    /// the first block and nothing not read yet.
+    #[test]
+    fn a_full_disk_frees_what_was_held_back() {
+        struct Full<'a>(&'a Freeing, Vec<u8>);
+        impl Write for Full<'_> {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                if self.0.freed.lock().unwrap().0 < 4 << 20 {
+                    return Err(io::Error::from_raw_os_error(112));
+                }
+                self.1.write(b)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data1.doi");
+        fs::write(&data, vec![7u8; 6 << 20]).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&data)
+            .unwrap();
+        win::set_sparse(&file).unwrap();
+        let start = 3 << 19;
+        let fr = Freeing::new(&file, &data, dir.path(), start, 0).unwrap();
+        fr.start(start);
+        fr.took(3 << 20, start + (3 << 20), 6 << 20).unwrap();
+        assert!(!marker(&data).exists(), "held back");
+        let mut out = Full(&fr, Vec::new());
+        write_patiently(&mut out, b"hello", Path::new("x"), Some(&fr)).unwrap();
+        assert_eq!(out.1, b"hello");
+        assert!(marker(&data).exists());
+        let now = fs::read(&data).unwrap();
+        for (i, unit) in now.chunks(1 << 20).enumerate() {
+            let want = if (2..4).contains(&i) { 0 } else { 7 };
+            assert!(unit.iter().all(|&b| b == want), "MiB {i}");
+        }
+        assert!(!fr.disk_full().unwrap(), "nothing more was read");
+    }
+
+    /// What a rerun may count as free and delete: the undone blocks' files,
+    /// whole or partly written, each once, and nothing else.
+    #[test]
+    fn leftovers_are_the_undone_blocks_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path();
+        let block = |names: &[(&str, bool)]| Block {
+            method: "storing".into(),
+            start: 0,
+            packed: 1,
+            entries: names
+                .iter()
+                .map(|&(n, is_dir)| crate::freearc::Entry {
+                    path: n.into(),
+                    size: 9,
+                    crc: 0,
+                    is_dir,
+                })
+                .collect(),
+            crc: crate::freearc::Crc::Ieee,
+        };
+        for d in ["d", "folder"] {
+            fs::create_dir(out.join(d)).unwrap();
+        }
+        for (f, n) in [
+            ("d/a", 5000),
+            ("d/a.unrepack-part", 70_000),
+            ("b.unrepack-part", 3000),
+            ("done", 100),
+            ("mine.unrepack-part", 100),
+        ] {
+            fs::write(out.join(f), vec![1; n]).unwrap();
+        }
+        let undone = [
+            block(&[("d", true), ("d/a", false), ("b", false)]),
+            block(&[("D/A", false), ("missing", false), ("folder", false)]),
+        ];
+        let got = leftovers(out, &undone);
+        assert_eq!(got.iter().map(|(_, n)| n).sum::<u64>(), 78_000);
+        let mut names: Vec<_> = got
+            .iter()
+            .map(|(p, _)| p.strip_prefix(out).unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["b.unrepack-part", "d/a", "d/a.unrepack-part"]);
+    }
+
     /// A plug-in whose 64-bit helper uses `Global\` names needs admin.
     #[test]
     fn global_names_need_admin() {
@@ -1572,6 +1866,14 @@ mod tests {
             .unwrap();
         assert_eq!(e.args, ["decode", "-t100p", "-", "-"]);
         assert_eq!(e.files, None);
+        // DODI's Red Dead Redemption 2.
+        let oo2 = "[External compressor:oo2reck,oo2recm]\nheader    = 0\nunpackcmd = {compressor} d <stdin> <stdout>\n";
+        fs::write(dir.path().join("oo2recm.exe"), b"").unwrap();
+        let e = External::from_ini(oo2, dir.path(), "oo2recm", "", &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(e.exe, dir.path().join("oo2recm.exe"));
+        assert_eq!(e.args, ["d"]);
         assert!(
             External::from_ini(ini, dir.path(), "bcm", "", &[]).is_err(),
             "header=1"

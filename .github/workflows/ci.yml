@@ -70,6 +70,9 @@ jobs:
             README.md
             LICENSE-*
 
+      # `unrepack update` relies on the asset names below (the zip, and the same
+      # name + .sha256 holding "<hash> *<zip name>") and on the zip's one top
+      # folder holding the exes. Change them together with src/update.rs.
       # A v* tag makes a draft release with the ready-to-run zip, built and
       # tested above, so nobody needs the source. The owner publishes it.
       - name: Draft release

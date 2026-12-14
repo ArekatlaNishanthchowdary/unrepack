@@ -7,7 +7,7 @@
 
 use std::io::Read;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -95,6 +95,125 @@ fn parse_progress(line: &str) -> Option<(String, u64, u64)> {
     let mut it = line.strip_prefix("@progress ")?.split_whitespace();
     let phase = it.next()?.to_string();
     Some((phase, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+}
+
+/// Whether the data file being read is freed as it is read, after this line
+/// of the CLI's: from when space runs low until the next data file starts. A
+/// decoder's own `extracting x` doesn't count.
+fn freeing_after(low: bool, line: &str) -> bool {
+    let next = line
+        .strip_prefix("extracting ")
+        .is_some_and(|f| Path::new(f).is_absolute());
+    line.starts_with("space is low: freeing ") || (low && !next)
+}
+
+/// The game's .exe, as the CLI's `game:` line says it.
+#[derive(Debug, PartialEq)]
+struct GameExe {
+    path: PathBuf,
+    params: String,
+    dir: String,
+    name: String,
+    /// Setup didn't declare it: the CLI picked the largest .exe.
+    guess: bool,
+}
+
+/// `game: <path>[TAB<parameters>TAB<working folder>TAB<icon name>]`, or
+/// `game (a guess): <path>`.
+fn parse_game(line: &str) -> Option<GameExe> {
+    let (guess, rest) = match line.strip_prefix("game: ") {
+        Some(r) => (false, r),
+        None => (true, line.strip_prefix("game (a guess): ")?),
+    };
+    let mut f = rest.splitn(4, '\t');
+    let path = PathBuf::from(f.next().filter(|p| !p.is_empty())?);
+    let mut next = || f.next().unwrap_or("").to_string();
+    Some(GameExe {
+        path,
+        params: next(),
+        dir: next(),
+        name: next(),
+        guess,
+    })
+}
+
+/// A shortcut's file name from `name`: no characters Windows forbids in file
+/// names, no dots or spaces at the ends.
+fn shortcut_name(name: &str, fallback: &str) -> String {
+    let clean = |s: &str| {
+        s.replace(|c: char| c.is_control() || "<>:\"/\\|?*".contains(c), "")
+            .trim_matches([' ', '.'])
+            .to_string()
+    };
+    [name, fallback]
+        .iter()
+        .map(|s| clean(s))
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| "Game".into())
+}
+
+/// Makes the shortcut to `g` in `folder` (the user's Desktop when None) and
+/// returns what to tell the user. The values go to PowerShell in environment
+/// variables, so no quoting of them is needed; the script has none of them in
+/// it. A shortcut of that name that points elsewhere is left alone: the new
+/// one is "Name (2)". ponytail: waits for PowerShell on the UI thread, like
+/// the Defender prompt.
+fn create_shortcut(folder: Option<&Path>, g: &GameExe) -> Result<String, String> {
+    const SCRIPT: &str = "$ErrorActionPreference='Stop'; \
+        [Console]::OutputEncoding=[Text.Encoding]::UTF8; \
+        $d=$env:UNREPACK_FOLDER; if(-not $d){$d=[Environment]::GetFolderPath('Desktop')}; \
+        $w=New-Object -ComObject WScript.Shell; $n=$env:UNREPACK_NAME; \
+        $p=Join-Path $d ($n+'.lnk'); $i=2; \
+        while(Test-Path -LiteralPath $p){ $o=$w.CreateShortcut($p); \
+        if($o.TargetPath -eq $env:UNREPACK_TARGET -and $o.Arguments -eq $env:UNREPACK_ARGS){ \
+        Write-Output ('has '+$p); exit 0 }; $p=Join-Path $d ($n+' ('+$i+').lnk'); $i++ }; \
+        $s=$w.CreateShortcut($p); $s.TargetPath=$env:UNREPACK_TARGET; \
+        $s.Arguments=$env:UNREPACK_ARGS; $s.WorkingDirectory=$env:UNREPACK_DIR; $s.Save(); \
+        Write-Output ('made '+$p)";
+    let exe_dir = g.path.parent().unwrap_or(Path::new("."));
+    let fallback = exe_dir
+        .ancestors()
+        .find_map(|a| a.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = if g.dir.is_empty() {
+        exe_dir.as_os_str().to_owned()
+    } else {
+        g.dir.clone().into()
+    };
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let ps = Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut cmd = Command::new(ps);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        SCRIPT,
+    ])
+    .env("UNREPACK_NAME", shortcut_name(&g.name, &fallback))
+    .env("UNREPACK_TARGET", &g.path)
+    .env("UNREPACK_ARGS", &g.params)
+    .env("UNREPACK_DIR", dir)
+    .env_remove("UNREPACK_FOLDER")
+    .stdin(Stdio::null())
+    .creation_flags(CREATE_NO_WINDOW);
+    if let Some(f) = folder {
+        cmd.env("UNREPACK_FOLDER", f);
+    }
+    let o = cmd
+        .output()
+        .map_err(|e| format!("Couldn't start PowerShell to make the shortcut: {e}"))?;
+    let out = String::from_utf8_lossy(&o.stdout);
+    match (o.status.success(), out.trim().split_once(' ')) {
+        (true, Some(("made", p))) => Ok(format!("Shortcut made: {p}")),
+        (true, Some(("has", p))) => Ok(format!("The shortcut is already there: {p}")),
+        _ => Err(format!(
+            "Couldn't make the shortcut: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+    }
 }
 
 fn human(b: u64) -> String {
@@ -259,13 +378,84 @@ fn restart_as_admin() -> bool {
     r as usize > 32
 }
 
+/// What the window does about a release newer than this one.
+#[derive(Debug, PartialEq)]
+enum UpdatePlan {
+    Nothing,
+    /// Nothing is started yet: install it right away.
+    Install,
+    /// The user has begun: say so, and let them choose when.
+    Offer,
+}
+
+fn update_plan(newer: bool, untouched: bool) -> UpdatePlan {
+    match (newer, untouched) {
+        (false, _) => UpdatePlan::Nothing,
+        (true, true) => UpdatePlan::Install,
+        (true, false) => UpdatePlan::Offer,
+    }
+}
+
+/// The version in `unrepack update --check`'s `update available: X.Y.Z`.
+fn parse_check(out: &str) -> Option<String> {
+    let v = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("update available: "))?;
+    (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')).then(|| v.into())
+}
+
+/// Runs `unrepack.exe <args>` hidden on a thread: its output, or its
+/// `error: ` text if it fails.
+fn spawn_cli(
+    exe: PathBuf,
+    args: &'static [&'static str],
+    ctx: &egui::Context,
+) -> Receiver<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let r = Command::new(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| e.to_string())
+            .and_then(|o| {
+                let out = String::from_utf8_lossy(&o.stdout).into_owned();
+                if o.status.success() {
+                    return Ok(out);
+                }
+                let err = String::from_utf8_lossy(&o.stderr);
+                Err(err
+                    .lines()
+                    .rev()
+                    .find_map(|l| l.strip_prefix("error: "))
+                    .unwrap_or("unrepack failed")
+                    .to_string())
+            });
+        let _ = tx.send(r);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+enum Update {
+    None,
+    /// A newer version, for the user to accept.
+    Offer(String),
+    Installing(String),
+    Failed(String),
+}
+
 struct Run {
     child: Child,
     rx: Receiver<String>,
     check_only: bool,
     mode: Mode,
-    /// The CLI reached the pass that changes the repack.
-    extracting: bool,
+    /// Space ran low: the data file being read is freed as it is read.
+    low: bool,
+    /// The game is unpacked; only its check may still be running.
+    done: bool,
     stopped: bool,
     exited: Option<bool>,
     pipes_closed: bool,
@@ -302,10 +492,29 @@ struct App {
     admin: bool,
     /// The last run unpacked the game, so there is a folder to open.
     unpacked: bool,
+    /// Where the last run says the game's .exe is.
+    game: Option<GameExe>,
+    /// This program, as found at start: a swap by an update must not move it.
+    exe: Option<PathBuf>,
+    update: Update,
+    check_rx: Option<Receiver<Result<String, String>>>,
+    install_rx: Option<Receiver<Result<String, String>>>,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(ctx: &egui::Context) -> Self {
+        let exe = std::env::current_exe().ok();
+        // A failed check (offline, GitHub down) is silent.
+        let check_rx = exe
+            .as_ref()
+            .filter(|_| std::env::var_os("UNREPACK_NO_UPDATE").is_none())
+            .map(|e| {
+                spawn_cli(
+                    e.with_file_name("unrepack.exe"),
+                    &["update", "--check"],
+                    ctx,
+                )
+            });
         App {
             repack: String::new(),
             parts: Vec::new(),
@@ -321,6 +530,79 @@ impl App {
             closing: false,
             admin: is_admin(),
             unpacked: false,
+            game: None,
+            exe,
+            update: Update::None,
+            check_rx,
+            install_rx: None,
+        }
+    }
+
+    /// Nothing run, asked or chosen yet.
+    fn untouched(&self) -> bool {
+        self.run.is_none()
+            && self.ask.is_none()
+            && self.repack.trim().is_empty()
+            && self.out.trim().is_empty()
+    }
+
+    fn installing(&self) -> bool {
+        matches!(self.update, Update::Installing(_))
+    }
+
+    /// Runs `unrepack update`. ponytail: a run can't start meanwhile (the
+    /// buttons are off), and the CLI finishes by itself if the window closes.
+    fn install(&mut self, ctx: &egui::Context, version: String) {
+        if let Some(exe) = &self.exe {
+            self.install_rx = Some(spawn_cli(
+                exe.with_file_name("unrepack.exe"),
+                &["update"],
+                ctx,
+            ));
+            self.update = Update::Installing(version);
+        }
+    }
+
+    /// Takes in the version check, and the install that follows it.
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.check_rx
+            && let r = rx.try_recv()
+            && !matches!(r, Err(TryRecvError::Empty))
+        {
+            self.check_rx = None;
+            let v = r.ok().and_then(Result::ok).as_deref().and_then(parse_check);
+            let plan = update_plan(v.is_some(), self.untouched());
+            if let Some(v) = v {
+                match plan {
+                    UpdatePlan::Install => self.install(ctx, v),
+                    _ => self.update = Update::Offer(v),
+                }
+            }
+        }
+        if let Some(rx) = &self.install_rx
+            && let r = rx.try_recv()
+            && !matches!(r, Err(TryRecvError::Empty))
+        {
+            self.install_rx = None;
+            let Update::Installing(v) = std::mem::replace(&mut self.update, Update::None) else {
+                return;
+            };
+            match r.map_err(|e| e.to_string()).and_then(|r| r) {
+                Err(e) => self.update = Update::Failed(format!("Update failed: {e}")),
+                // The new program, with the check off so a bad release can't loop.
+                Ok(_) => match self
+                    .exe
+                    .as_ref()
+                    .map(|e| Command::new(e).env("UNREPACK_NO_UPDATE", "1").spawn())
+                {
+                    Some(Ok(_)) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    _ => {
+                        self.update = Update::Failed(format!(
+                            "Updated to {v}, but unrepack-gui.exe didn't start again. Start it yourself."
+                        ))
+                    }
+                },
+            }
         }
     }
 
@@ -403,6 +685,9 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context, check: bool) {
+        if self.installing() {
+            return;
+        }
         if self.repack.trim().is_empty() || self.out.trim().is_empty() {
             self.outcome = Some(Outcome::Failed(
                 "Choose the repack folder and where to install first.".into(),
@@ -421,6 +706,7 @@ impl App {
         self.progress = None;
         self.outcome = None;
         self.unpacked = false;
+        self.game = None;
         let exe = match std::env::current_exe() {
             Ok(e) => e.with_file_name("unrepack.exe"),
             Err(e) => {
@@ -486,7 +772,8 @@ impl App {
             rx,
             check_only: check,
             mode: self.mode,
-            extracting: false,
+            low: false,
+            done: false,
             stopped: false,
             exited: None,
             pipes_closed: false,
@@ -500,11 +787,25 @@ impl App {
             match run.rx.try_recv() {
                 Ok(line) => {
                     if let Some(p) = parse_progress(&line) {
-                        run.extracting |= p.0 == "extracting";
                         self.progress = Some(p);
                         continue;
                     }
-                    run.extracting |= line == "extracting" || line.starts_with("extracting ");
+                    // What decoders print comes before this line, so only
+                    // the CLI's own `game:` line counts.
+                    run.done |= line.starts_with("done: ");
+                    if run.done
+                        && self.game.is_none()
+                        && let Some(mut g) = parse_game(&line)
+                    {
+                        if g.name.is_empty() {
+                            g.name = Path::new(self.out.trim())
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                        }
+                        self.game = Some(g);
+                    }
+                    run.low = !run.done && freeing_after(run.low, &line);
                     self.log.push(line);
                 }
                 Err(TryRecvError::Empty) => break,
@@ -532,12 +833,15 @@ impl App {
                 .find(|l| l.starts_with(prefix))
                 .cloned()
         };
-        self.outcome = Some(if run.stopped {
+        self.outcome = Some(if run.stopped && run.done {
+            self.unpacked = true;
+            Outcome::Stopped("The game is unpacked. Only its check was stopped.".into())
+        } else if run.stopped {
             let mut msg = "Stopped.".to_string();
             if !run.check_only {
                 msg += " Press Unpack again, with the same repack, folder and choices, to continue \
                          where it stopped.";
-                if run.mode == Mode::FreeAsRead && run.extracting {
+                if run.mode == Mode::FreeAsRead && run.low {
                     msg += " The data file being read was partly freed: if so, unrepack names it, \
                              to download again.";
                 }
@@ -564,6 +868,8 @@ impl App {
             if !self.admin && self.log.iter().any(|l| l.contains("CLS error")) {
                 err += "\nThe decoders failed without administrator rights: restart as administrator and try again.";
             }
+            // The game is unpacked, but its check failed.
+            self.unpacked = run.done;
             Outcome::Failed(err)
         });
         if !ok || run.stopped {
@@ -580,11 +886,12 @@ impl App {
         }
     }
 
-    /// Stopping now loses part of the data file being read.
+    /// Stopping now loses part of the data file being read: space ran low,
+    /// so it is being freed. Until then it is whole.
     fn stop_destroys(&self) -> bool {
         self.run
             .as_ref()
-            .is_some_and(|r| !r.check_only && r.mode == Mode::FreeAsRead && r.extracting)
+            .is_some_and(|r| !r.check_only && r.mode == Mode::FreeAsRead && r.low)
     }
 
     fn folder_row(
@@ -610,6 +917,7 @@ impl App {
     fn body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let running = self.run.is_some();
+        let installing = self.installing();
         ui.heading(RichText::new("unrepack").strong());
         ui.label(
             RichText::new(
@@ -618,6 +926,45 @@ impl App {
             .weak(),
         );
         ui.add_space(4.0);
+
+        let info = ui.visuals().hyperlink_color;
+        match &self.update {
+            Update::None => {}
+            Update::Installing(v) => banner(ui, info, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!("Updating to {v}…"))
+                            .color(info)
+                            .strong(),
+                    );
+                });
+            }),
+            Update::Offer(v) => {
+                let v = v.clone();
+                banner(ui, info, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Version {v} is out."))
+                                .color(info)
+                                .strong(),
+                        );
+                        if ui
+                            .add_enabled(!running, egui::Button::new("Update and restart"))
+                            .clicked()
+                        {
+                            self.install(&ctx, v);
+                        }
+                    });
+                });
+            }
+            Update::Failed(m) => {
+                let err = ui.visuals().error_fg_color;
+                banner(ui, err, |ui| {
+                    ui.label(RichText::new(m).color(err).strong());
+                });
+            }
+        }
 
         if !self.admin {
             let warn = ui.visuals().warn_fg_color;
@@ -630,7 +977,10 @@ impl App {
                     );
                     ui.label("The repacks' decoders need it to unpack; Check space works without.");
                     if ui
-                        .add_enabled(!running, egui::Button::new("Restart as administrator"))
+                        .add_enabled(
+                            !running && !installing,
+                            egui::Button::new("Restart as administrator"),
+                        )
                         .clicked()
                         && restart_as_admin()
                     {
@@ -705,8 +1055,8 @@ impl App {
                         (
                             Mode::FreeAsRead,
                             "Free the repack while reading it",
-                            "Least space. A crash or power cut partway loses the data file being read: \
-                             you'd download that one again.",
+                            "Least space. If the drive runs low on space, a crash or power cut after that \
+                             loses the data file being read: you'd download that one again.",
                             true,
                         )
                     },
@@ -736,7 +1086,7 @@ impl App {
             let unpack = egui::Button::new(RichText::new("Unpack").strong().color(Color32::WHITE))
                 .fill(ui.visuals().selection.bg_fill)
                 .min_size(egui::vec2(120.0, 32.0));
-            if ui.add_enabled(!running, unpack).clicked() {
+            if ui.add_enabled(!running && !installing, unpack).clicked() {
                 if self.mode == Mode::Keep {
                     self.start(&ctx, false);
                 } else {
@@ -745,7 +1095,10 @@ impl App {
             }
             let side = egui::vec2(0.0, 32.0);
             if ui
-                .add_enabled(!running, egui::Button::new("Check space").min_size(side))
+                .add_enabled(
+                    !running && !installing,
+                    egui::Button::new("Check space").min_size(side),
+                )
                 .clicked()
             {
                 self.start(&ctx, true);
@@ -761,6 +1114,40 @@ impl App {
                 && ui.button("📂 Open install folder").clicked()
             {
                 let _ = Command::new("explorer").arg(&self.out).spawn();
+            }
+            let mut shortcut = None;
+            if self.unpacked
+                && let Some(g) = &self.game
+                && g.path.is_file()
+            {
+                let guess = if g.guess { " (a guess)" } else { "" };
+                if ui
+                    .button(format!("Show the game's .exe{guess}"))
+                    .on_hover_text(g.path.display().to_string())
+                    .clicked()
+                {
+                    // Explorer wants /select,"path" with its own quotes.
+                    let _ = Command::new("explorer")
+                        .raw_arg(format!("/select,\"{}\"", g.path.display()))
+                        .spawn();
+                }
+                if ui
+                    .button(format!("Create desktop shortcut{guess}"))
+                    .clicked()
+                {
+                    shortcut = Some(create_shortcut(None, g));
+                }
+            }
+            if let Some(r) = shortcut {
+                let ok = r.is_ok();
+                let msg = r.unwrap_or_else(|e| e);
+                self.outcome = Some(match self.outcome.take() {
+                    Some(Outcome::Ok(m)) if ok => Outcome::Ok(format!("{m}\n{msg}")),
+                    Some(Outcome::Ok(m) | Outcome::Failed(m)) => {
+                        Outcome::Failed(format!("{m}\n{msg}"))
+                    }
+                    _ => Outcome::Failed(msg),
+                });
             }
         });
         if ui
@@ -786,6 +1173,7 @@ impl App {
             // The mode can't change during a run, and still shows the last run's after it.
             let step = match (phase.as_str(), self.mode) {
                 ("verifying", _) => "Step 1 of 2: checking every file before anything is changed",
+                ("checking", _) => "Checking the finished game",
                 ("extracting", Mode::DeleteEach | Mode::FreeAsRead | Mode::FreePerBlock) => {
                     "Step 2 of 2: unpacking"
                 }
@@ -850,6 +1238,7 @@ impl App {
             return;
         }
         let destroys = self.stop_destroys();
+        let done = self.run.as_ref().is_some_and(|r| r.done);
         let mut answer = None;
         let defender = format!(
             "Windows Defender often flags a repack's decoders and Setup.exe and removes them while \
@@ -869,8 +1258,9 @@ impl App {
                 ),
                 Ask::Extract if self.mode == Mode::FreeAsRead => (
                     "Free the repack while reading it?",
-                    "This frees the repack's bytes as they are read. If the run stops partway (a crash, a \
-                     power cut, a decoder failure), the data file being read is partly gone: pressing Unpack \
+                    "Each block of the repack is freed once its files are on disk. If the drive runs low on \
+                     space, the block being read is freed as it is read. If the run stops after that (a crash, \
+                     a power cut, a decoder failure), the data file being read is partly gone: pressing Unpack \
                      again finishes everything else and names that one file to download again. Every file is \
                      checked first, before anything is freed.\n\n\
                      unrepack runs the decoders that came with the download.",
@@ -889,11 +1279,23 @@ impl App {
                      first, before anything is deleted.\n\nunrepack runs the decoders that came with the download.",
                     "Unpack and delete",
                 ),
+                Ask::Stop | Ask::Close if done => (
+                    "Stop checking the game?",
+                    "The game is already unpacked. Only the check of its files stops.",
+                    "Stop",
+                ),
                 Ask::Stop | Ask::Close if destroys => (
                     "Stop now and lose part of the repack?",
-                    "The data file being read is partly freed already. Stopping now means downloading that \
-                     data file again; pressing Unpack again continues with everything else.",
+                    "Space ran low, so the data file being read is partly freed already. Stopping now means \
+                     downloading that data file again; pressing Unpack again continues with everything else.",
                     "Stop anyway",
+                ),
+                Ask::Stop | Ask::Close if self.mode == Mode::FreeAsRead => (
+                    "Stop unpacking?",
+                    "Space hasn't run low, so the data file being read is still whole: press Unpack again, with \
+                     the same repack, folder and choices, to continue where it stopped. Only one of Setup's own \
+                     commands can't be continued: if one is running, let it finish first.",
+                    "Stop",
                 ),
                 Ask::Stop | Ask::Close => (
                     "Stop unpacking?",
@@ -956,6 +1358,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll();
+        self.poll_update(&ctx);
         if self.run.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
             // Closing the window would leave the CLI running unseen, or kill
@@ -985,7 +1388,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            Ok(Box::new(App::new(&cc.egui_ctx)))
         }),
     )
 }
@@ -1062,6 +1465,31 @@ mod tests {
     }
 
     #[test]
+    fn stopping_is_a_loss_from_low_space_to_the_next_data_file() {
+        let after = |lines: &[&str]| lines.iter().fold(false, |l, x| freeing_after(l, x));
+        let low = "space is low: freeing data1.doi as it is read from here on";
+        assert!(!after(&["extracting", r"extracting C:\r\data1.doi"]));
+        assert!(after(&[r"extracting C:\r\data1.doi", low, "rzw: 42% done"]));
+        assert!(after(&[low, "extracting", "extracting textures"]));
+        assert!(!after(&[low, r"extracting C:\r\data2.doi"]));
+    }
+
+    #[test]
+    fn update_plans_and_check_output() {
+        assert_eq!(update_plan(false, true), UpdatePlan::Nothing);
+        assert_eq!(update_plan(false, false), UpdatePlan::Nothing);
+        assert_eq!(update_plan(true, true), UpdatePlan::Install);
+        assert_eq!(update_plan(true, false), UpdatePlan::Offer);
+        assert_eq!(
+            parse_check("update available: 0.3.2\r\n"),
+            Some("0.3.2".into())
+        );
+        assert_eq!(parse_check("up to date: 0.3.1\n"), None);
+        assert_eq!(parse_check("update available: \n"), None);
+        assert_eq!(parse_check("update available: 1.2.3; calc"), None);
+    }
+
+    #[test]
     fn defender_command_quotes_paths() {
         let c = defender_command(
             Path::new(r"C:\u"),
@@ -1072,5 +1500,77 @@ mod tests {
             c.ends_with(r" -ExclusionPath 'D:\Bob''s Game [DODI Repack]'"),
             "{c}"
         );
+    }
+
+    #[test]
+    fn game_lines_and_shortcut_names() {
+        assert_eq!(
+            parse_game("game: C:\\G\\a.exe\t-w 1\tC:\\G\tMy Game"),
+            Some(GameExe {
+                path: r"C:\G\a.exe".into(),
+                params: "-w 1".into(),
+                dir: r"C:\G".into(),
+                name: "My Game".into(),
+                guess: false
+            })
+        );
+        let g = parse_game("game (a guess): C:\\G\\a b.exe").unwrap();
+        assert!(g.guess && g.params.is_empty() && g.name.is_empty());
+        assert_eq!(g.path, Path::new(r"C:\G\a b.exe"));
+        assert_eq!(parse_game("game: "), None);
+        assert_eq!(parse_game("gamer: x"), None);
+        assert_eq!(shortcut_name("A: B/C?*.", "F"), "A BC");
+        assert_eq!(shortcut_name(" ?? ", "Folder"), "Folder");
+        assert_eq!(shortcut_name("", ""), "Game");
+    }
+
+    #[test]
+    fn shortcut_is_made_once_and_never_overwrites() {
+        let d = std::env::temp_dir().join(format!("unrepack-lnk-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let root = std::env::var("SystemRoot").unwrap();
+        let game = |exe: &str, params: &str| GameExe {
+            path: Path::new(&root).join("System32").join(exe),
+            params: params.into(),
+            dir: String::new(),
+            name: "It's a \u{2019}test\u{2018} $x `y` \"z\"".into(),
+            guess: false,
+        };
+        let msg = create_shortcut(Some(&d), &game("notepad.exe", "a 'b' \u{2019}c")).unwrap();
+        assert!(msg.starts_with("Shortcut made: "), "{msg}");
+        assert!(
+            msg.ends_with("It's a \u{2019}test\u{2018} $x `y` z.lnk"),
+            "{msg}"
+        );
+        let again = create_shortcut(Some(&d), &game("notepad.exe", "a 'b' \u{2019}c")).unwrap();
+        assert!(
+            again.starts_with("The shortcut is already there"),
+            "{again}"
+        );
+        let other = create_shortcut(Some(&d), &game("calc.exe", "")).unwrap();
+        assert!(other.ends_with("z (2).lnk"), "{other}");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        let read = |f: &str| {
+            let o = Command::new(Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:F); $s.TargetPath+'|'+$s.Arguments+'|'+$s.WorkingDirectory")
+                .env("F", d.join(f))
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let n = "It's a \u{2019}test\u{2018} $x `y` z";
+        let t = Path::new(&root).join("System32");
+        assert_eq!(
+            read(&format!("{n}.lnk")).to_lowercase(),
+            format!(
+                "{}|a 'b' \u{2019}c|{}",
+                t.join("notepad.exe").display(),
+                t.display()
+            )
+            .to_lowercase()
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

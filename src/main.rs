@@ -5,13 +5,16 @@
 #[macro_use]
 mod log;
 mod builtin;
+mod check;
 mod extract;
 mod freearc;
+mod game;
 mod ifps;
 mod inno;
 mod recipe;
 mod resume;
 mod tornado;
+mod update;
 mod win;
 mod zip;
 
@@ -36,7 +39,12 @@ Usage:
   unrepack extract <repack folder | data files... | zip files...> -o <output folder> [options]
   unrepack parts <repack folder>              which data files always install, and which
                                               are languages or extras to choose from
+  unrepack check <game folder>                check a finished FitGirl game against the MD5 list
+                                              in its _Redist folder (read-only)
   unrepack decoders <Setup.exe> -o <folder>   copy the decoders out of the installer
+  unrepack update [--check]                   install the newest release from github.com
+                                              (the only command that uses the network);
+                                              --check only says whether there is one
 
 A folder extracts every data file in it, or every ZIP if it has no data files
 (stored and deflate entries; no passwords). To choose languages and extras as the
@@ -51,9 +59,10 @@ Options:
   --log <file>      also write every message and a progress line every 5 s to <file>
   --check           plan only: say whether it fits, change nothing
   --delete-each     delete each data file once all of it is extracted
-  --free-as-read    free each data file's bytes as they are decoded: the least space. A
-                    crash partway through a block loses that data file's freed part; a
-                    rerun finishes the rest and asks for that one file again
+  --free-as-read    free each data file's bytes as they are decoded: the least space. The
+                    block being decoded is kept whole until space runs low. A crash after
+                    that loses that data file's freed part; a rerun finishes the rest and
+                    asks for that one file again
   --free-per-block  free a block's bytes only once its files are on disk: a crash loses
                     nothing, but a data file that is one block (most DODI repacks) frees
                     nothing until it is done, like --delete-each
@@ -62,6 +71,10 @@ Options:
                     before any of it is gone; it doubles the time
   --no-verify       skip that pass even when freeing or deleting (removes the safety net)
   --yes             don't ask before freeing or deleting
+
+A finished extraction says where the game's .exe is, `game: <path>` when Setup.exe
+declares a shortcut to it, else `game (a guess): <path>`. When the repack brought
+an MD5 list (FitGirl's), the unpacked game is checked against it too.
 
 A stopped extraction (crash, power cut, closed window, decoder error) continues where
 it left off when the same command is run again: the output folder remembers it.
@@ -917,12 +930,10 @@ fn confirm(question: &str) -> Result<bool> {
 /// `<hash> *..\fg-01.bin` lines of FitGirl's MD5 lists: (lowercase file
 /// name, lowercase hash).
 fn md5_list(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .filter_map(|l| {
-            let (h, f) = l.trim().split_once(' ')?;
-            let f = f.trim_start_matches('*').rsplit(['\\', '/']).next()?;
-            (h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                .then(|| (f.to_lowercase(), h.to_lowercase()))
+    check::lines(text)
+        .filter_map(|(_, h, f)| {
+            let f = f.rsplit(['\\', '/']).next()?;
+            Some((f.to_lowercase(), h.to_lowercase()))
         })
         .collect()
 }
@@ -1009,6 +1020,8 @@ fn extract_cmd(a: Args) -> Result<()> {
         .context("say where to extract with -o <folder>")?;
     let out = std::path::absolute(&out)?;
     win::watch_memory();
+    // Held to the end of the run, so `unrepack update` can't swap the host.
+    let _host = update::hold_host();
     // An extraction that stopped left its journal in the output folder; it
     // names the data files, some of which may be deleted by now.
     let mut prior = resume::peek(&out)?;
@@ -1045,6 +1058,8 @@ fn extract_cmd(a: Args) -> Result<()> {
     // Archives Setup unpacks into its temp folder for later steps: (file,
     // the folder in it that's wanted, index).
     let mut tools = Vec::new();
+    // The MD5 lists Setup puts in the game folder, for the finished check.
+    let mut lists: Vec<String> = Vec::new();
     let files = match &steps {
         None => files,
         Some(steps) => {
@@ -1141,9 +1156,9 @@ fn extract_cmd(a: Args) -> Result<()> {
         }
         jobs.push((f.clone(), arc));
     }
-    // With --free-as-read, blocks after the last checkpoint were freed as
-    // they were read: one whose files are all on disk is done, and one that
-    // is partly freed can't be decoded again, short of a fresh copy.
+    // With --free-as-read, blocks after the last checkpoint may be freed:
+    // one whose files are all on disk is done, and one that is partly freed
+    // can't be decoded again, short of a fresh copy.
     if let Some(j) = prior.as_mut()
         && j.header.mode == Mode::FreeAsRead
     {
@@ -1165,6 +1180,12 @@ fn extract_cmd(a: Args) -> Result<()> {
                          command: it goes on from there. The other data files are fine."
                     );
                 }
+                break;
+            }
+            // The stopped run got no further than this data file. A later one
+            // only looks done if it shares files with those before it, which
+            // may be written again now.
+            if !j.complete(i) {
                 break;
             }
         }
@@ -1309,6 +1330,10 @@ fn extract_cmd(a: Args) -> Result<()> {
             "Setup.exe puts these in the game folder itself: {}",
             own.join(", ")
         );
+        lists = own
+            .into_iter()
+            .filter(|n| n.to_ascii_lowercase().ends_with(".md5"))
+            .collect();
     }
     let out_volume = win::volume(&out)?;
     let present = || jobs.iter().map(|(f, _)| f).filter(|f| f.exists());
@@ -1377,7 +1402,8 @@ fn extract_cmd(a: Args) -> Result<()> {
         })
         .collect();
     if let Some(j) = &prior {
-        let n: usize = jobs.iter().map(|(_, a)| a.blocks.len()).sum();
+        // From the journal: a data file already deleted has no blocks in `jobs`.
+        let n: usize = j.header.data.iter().map(|d| d.blocks).sum();
         let done: usize = (0..jobs.len()).map(|i| j.blocks_done(i)).sum();
         say!(
             "continuing the extraction that stopped in {}: {done} of {n} block(s) are done",
@@ -1387,7 +1413,14 @@ fn extract_cmd(a: Args) -> Result<()> {
     let total_out: u64 = rest.iter().map(|(_, a)| a.unpacked()).sum();
     let total_in: u64 = rest.iter().map(|(_, a)| a.len).sum();
     let need = space_needed(&rest, mode);
-    let free = win::free_space(&out)?;
+    // What the stopped run wrote of the data file it was in, past its last
+    // done block, is deleted and written again, so its space counts as free.
+    let redo = prior
+        .as_ref()
+        .and_then(|j| (0..rest.len()).find(|&i| !j.complete(i)))
+        .map_or(Vec::new(), |i| extract::leftovers(&out, &rest[i].1.blocks));
+    let reused: u64 = redo.iter().map(|(_, n)| n).sum();
+    let free = win::free_space(&out)? + reused;
     say!(
         "{} data file(s), {} packed, {} to write; free {}, needed {}{}",
         jobs.len(),
@@ -1402,6 +1435,13 @@ fn extract_cmd(a: Args) -> Result<()> {
             Mode::Keep => "",
         }
     );
+    if reused > 0 {
+        say!(
+            "{} of what counts as free is files the stopped run left unfinished, which are deleted \
+             and written again",
+            human(reused)
+        );
+    }
     if mode == Mode::Keep
         && prior.is_none()
         && steps
@@ -1436,9 +1476,11 @@ fn extract_cmd(a: Args) -> Result<()> {
     if mode.removes() && !a.yes {
         let q = match mode {
             Mode::FreeAsRead => {
-                "This frees the repack's bytes as they are read. If the run stops partway through a \
-                 block (a crash or power cut), that data file's freed part is gone: running the same \
-                 command again finishes everything else and asks you to download that one file again."
+                "This frees each block of the repack once its files are on disk, and as it is read \
+                 once space runs low. If the run stops partway through a block after that (a crash or \
+                 power cut), that data file's freed part is gone: running the same command again \
+                 finishes everything else and asks you to download that one file again. If space \
+                 never ran low, it goes on from there."
             }
             Mode::FreePerBlock => {
                 "This frees each block of the repack once its files are on disk. If the run stops, \
@@ -1496,6 +1538,7 @@ fn extract_cmd(a: Args) -> Result<()> {
         }
     }
 
+    let mut temp_peak = 0;
     if a.verify && total_out > 0 {
         let mut p = Progress::new(total_out);
         let temp = extract::FolderPeak::start(dec.work.clone());
@@ -1515,6 +1558,7 @@ fn extract_cmd(a: Args) -> Result<()> {
             }
         }
         let temp = temp.finish();
+        temp_peak = temp;
         note!("every file's CRC matches");
         // The plan above was an estimate; the verify pass measured the two
         // things it couldn't know, so check again before anything changes.
@@ -1530,7 +1574,7 @@ fn extract_cmd(a: Args) -> Result<()> {
             need
         };
         let measured = base + temp;
-        let free_now = win::free_space(&out)?;
+        let free_now = win::free_space(&out)? + reused;
         say!(
             "measured: decoder temp files peaked at {}, output ran at most {} ahead of the input; needs {}, free {}",
             human(temp),
@@ -1565,6 +1609,8 @@ fn extract_cmd(a: Args) -> Result<()> {
             },
         )?,
     };
+    journal.temp = temp_peak;
+    journal.leftovers = redo.into_iter().map(|(p, _)| p).collect();
     let mut p = Progress::new(total_out);
     if let (Some(steps), Some(pl)) = (&steps, &places) {
         // What Setup installs into the game folder itself: FitGirl's hash
@@ -1641,6 +1687,21 @@ fn extract_cmd(a: Args) -> Result<()> {
             human(total_out),
             out.display()
         );
+        game::announce(&out, setup_in(&src_dir).as_deref());
+        // Setup's steps were followed, so every file is final: a mismatch is
+        // an error, though the game is unpacked. A step may have joined or
+        // deleted lists; only those still there are used.
+        let lists: Vec<PathBuf> = lists
+            .iter()
+            .map(|n| out.join(n))
+            .filter(|p| p.is_file())
+            .collect();
+        if !lists.is_empty() {
+            let r = check::run(&out, &lists)?;
+            if r.total > 0 {
+                check::report(&r, true)?;
+            }
+        }
         return Ok(());
     }
     journal.lazy_end = mode == Mode::Keep;
@@ -1668,6 +1729,7 @@ fn extract_cmd(a: Args) -> Result<()> {
     journal.finish()?;
     let _ = fs::remove_dir(&dec.work);
     say!("done: {} in {}", human(total_out), out.display());
+    game::announce(&out, setup_in(&src_dir).filter(|_| !zips).as_deref());
     Ok(())
 }
 
@@ -1690,6 +1752,12 @@ fn main() -> ExitCode {
                 };
                 parts_cmd(dir)
             }
+            "check" => {
+                let [dir] = a.inputs.as_slice() else {
+                    bail!("usage: unrepack check <game folder>");
+                };
+                check::check_cmd(dir)
+            }
             "decoders" => {
                 let (Some(setup), Some(out), 1) = (a.inputs.first(), &a.out, a.inputs.len()) else {
                     bail!("usage: unrepack decoders <Setup.exe> -o <folder>");
@@ -1698,6 +1766,7 @@ fn main() -> ExitCode {
                 say!("{n} files, every SHA-1 matching, in {}", out.display());
                 Ok(())
             }
+            "update" => update::run(a.check),
             _ => {
                 print!("{USAGE}");
                 Ok(())

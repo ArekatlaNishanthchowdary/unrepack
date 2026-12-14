@@ -16,8 +16,8 @@
 //! `--free-as-read` frees blocks the journal doesn't have yet, so a rerun
 //! looks at the blocks after the last checkpoint itself: one whose files
 //! are all there with the right CRCs is done (each was flushed before it got
-//! its name), one whose start reads as freed is lost, and the first that is
-//! neither is decoded again.
+//! its name), one whose start reads as freed (space ran low while it was
+//! decoded) is lost, and the first that is neither is decoded again.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -38,9 +38,10 @@ const CHECKPOINT_TIME: Duration = Duration::from_secs(60);
 pub enum Mode {
     Keep,
     DeleteEach,
-    /// Frees packed bytes as the decoders read them.
+    /// Frees a block's packed bytes once its files are on disk, flushed one by
+    /// one, or as the decoders read them when space is low.
     FreeAsRead,
-    /// Frees a block's packed bytes once its files are on disk.
+    /// Frees a block's packed bytes once the journal has it as done.
     FreePerBlock,
 }
 
@@ -104,6 +105,11 @@ pub struct Journal {
     /// its last checkpoint isn't flushed, since the journal is deleted next.
     /// Flushing 5,000 files there doubled a 15 s extraction.
     pub lazy_end: bool,
+    /// The most the decoders' temp files took in the verify pass, 0 without.
+    pub temp: u64,
+    /// The stopped run's files that the first data file decoded now writes
+    /// again (`extract::leftovers`): deleted when its decoding starts.
+    pub leftovers: Vec<PathBuf>,
 }
 
 /// Reads the journal in `out`, if there is one.
@@ -169,6 +175,8 @@ pub fn peek(out: &Path) -> Result<Option<Journal>> {
         pending_bytes: 0,
         since: Instant::now(),
         lazy_end: false,
+        temp: 0,
+        leftovers: Vec::new(),
     };
     // Only the last line can be cut short; anything unreadable is skipped.
     for l in lines {
