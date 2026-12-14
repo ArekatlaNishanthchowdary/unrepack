@@ -256,8 +256,11 @@ impl External {
             get("header") == Some("0"),
             "arc.ini method '{name}' doesn't set header = 0; not supported"
         );
+        // {compressor} is the method's own name: one section can serve several
+        // programs (DODI's oo2reck, oo2recm, oo2recs).
         let sub = |s: &str| {
-            s.replace("$$arcpackedfile$$", "packed")
+            s.replace("{compressor}", name)
+                .replace("$$arcpackedfile$$", "packed")
                 .replace("$$arcdatafile$$", "data")
         };
         let options = params.replace(':', " ");
@@ -1863,6 +1866,14 @@ mod tests {
             .unwrap();
         assert_eq!(e.args, ["decode", "-t100p", "-", "-"]);
         assert_eq!(e.files, None);
+        // DODI's Red Dead Redemption 2.
+        let oo2 = "[External compressor:oo2reck,oo2recm]\nheader    = 0\nunpackcmd = {compressor} d <stdin> <stdout>\n";
+        fs::write(dir.path().join("oo2recm.exe"), b"").unwrap();
+        let e = External::from_ini(oo2, dir.path(), "oo2recm", "", &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(e.exe, dir.path().join("oo2recm.exe"));
+        assert_eq!(e.args, ["d"]);
         assert!(
             External::from_ini(ini, dir.path(), "bcm", "", &[]).is_err(),
             "header=1"
