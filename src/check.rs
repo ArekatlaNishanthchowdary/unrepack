@@ -18,6 +18,7 @@ const NAMED: usize = 20;
 /// The hash lines of a list: (line number, hash, file as written). Anything
 /// else, comments (`;`) included, is skipped.
 pub fn lines(text: &str) -> impl Iterator<Item = (usize, &str, &str)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     text.lines().enumerate().filter_map(|(i, l)| {
         let (h, f) = l.trim().split_once(' ')?;
         (h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -185,6 +186,15 @@ mod tests {
     use super::*;
 
     const H: &str = "900150983cd24fb0d6963f7d28e17f72"; // "abc"
+
+    #[test]
+    fn a_utf8_bom_does_not_hide_the_first_file() {
+        let text = format!("\u{feff}{H} *..\\fg-01.bin\r\n{H} *..\\fg-02.bin\r\n");
+        assert_eq!(
+            lines(&text).collect::<Vec<_>>(),
+            [(1, H, r"..\fg-01.bin"), (2, H, r"..\fg-02.bin")]
+        );
+    }
 
     #[test]
     fn parses_and_resolves() {
