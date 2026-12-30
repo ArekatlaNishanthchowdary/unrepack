@@ -112,7 +112,9 @@ Language packs often hold the same file, such as `sound\desktop.ini`. As with th
 
 ### Setup's install steps
 
-Some repacks need more than unpacking. A FitGirl installer can unpack its own tools first, extract the data files in an order of its choosing, then run commands that rebuild game files from stored pieces, edit `.ini` files and delete what's left. unrepack reads those steps out of the compiled script in `Setup.exe` (Inno Setup 5.5) and does them in Setup's order. When the script only unpacks the data files, unrepack extracts them by name as usual.
+Some repacks need more than unpacking. A FitGirl installer can unpack its own tools first, extract the data files in an order of its choosing, then run commands that rebuild game files from stored pieces, edit `.ini` files and delete what's left. unrepack reads those steps out of the compiled script in `Setup.exe` (Inno Setup 5.5) and does them in Setup's order. When the script only unpacks the data files into the game folder itself, unrepack extracts them by name as usual.
+
+If Setup unpacks a data file into a subfolder such as `{app}\game`, unrepack puts its files under `game\` in the output folder. Other data files can still go straight into the output folder.
 
 - **Commands run as Setup runs them**, in the game folder or Setup's temp folder, and their output goes to the log. A non-zero exit code is logged, not fatal, because Setup ignores it too: FitGirl's batch scripts delete themselves as their last line, which `cmd` reports as an error.
 - **A batch script Setup starts without waiting runs after the next unpack.** FitGirl's patch script loops until the data file being unpacked has written the files it patches. unrepack runs it once that unpack is done.
