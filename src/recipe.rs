@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::freearc::safe_path;
 use crate::ifps::{Call, Val};
 
 #[derive(Debug, PartialEq)]
@@ -20,12 +21,13 @@ pub enum Step {
         value: String,
     },
     /// ISArcExtract of `{src}\<data>`. `tools` unpacks into `{tmp}` (the
-    /// installer's own helpers), else into `{app}`. `sub`: only what is
-    /// under that folder in the archive, with the folder taken off.
+    /// installer's own helpers), else into `dest` under `{app}`. `sub`: only
+    /// what is under that folder in the archive, with the folder taken off.
     /// `component`: the wizard choice it belongs to (`local\eng`), if any.
     Extract {
         data: String,
         tools: bool,
+        dest: PathBuf,
         sub: String,
         component: Option<String>,
     },
@@ -134,10 +136,18 @@ pub fn steps(calls: &[Call]) -> Result<Vec<Step>> {
                 let src = text(c, 2)?;
                 let data = plain(src, "{src}")
                     .with_context(|| format!("Setup unpacks {src}, which isn't next to it"))?;
-                let tools = match text(c, 3)?.trim_end_matches('\\') {
-                    "{tmp}" => true,
-                    "{app}" => false,
-                    to => bail!("Setup unpacks {data} into {to}, which unrepack can't follow"),
+                let to = text(c, 3)?.trim_end_matches('\\');
+                let tools = to == "{tmp}";
+                let dest = if tools || to == "{app}" {
+                    PathBuf::new()
+                } else if let Some(("{app}" | "(app)", folder)) = to.split_once('\\')
+                    && !folder.starts_with('\\')
+                    && !folder.contains(['/', '{', '}'])
+                {
+                    safe_path(b"", folder.as_bytes())
+                        .with_context(|| format!("Setup unpacks {data} into {to}"))?
+                } else {
+                    bail!("Setup unpacks {data} into {to}, which unrepack can't follow");
                 };
                 let cfg = text(c, 7)?;
                 ensure!(
@@ -145,6 +155,10 @@ pub fn steps(calls: &[Call]) -> Result<Vec<Step>> {
                     "Setup unpacks {data} with {cfg}, not its arc.ini"
                 );
                 let sub = text(c, 4)?.trim_matches('\\').to_string();
+                ensure!(
+                    dest.as_os_str().is_empty() || sub.is_empty(),
+                    "Setup unpacks only {sub} from {data} into {to}, which unrepack can't follow"
+                );
                 ensure!(
                     !sub.split('\\').any(|p| p == ".." || p.contains(':')),
                     "Setup unpacks {data} from an odd folder: {sub}"
@@ -156,6 +170,7 @@ pub fn steps(calls: &[Call]) -> Result<Vec<Step>> {
                 out.push(Step::Extract {
                     data,
                     tools,
+                    dest,
                     sub,
                     component,
                 });
@@ -273,16 +288,15 @@ pub fn product(makes: &str) -> Option<&str> {
     .then_some(makes)
 }
 
-/// Whether following the script matters: it unpacks helper tools for later
-/// steps, or runs commands after unpacking. Otherwise the plain number-order
-/// extraction is the same thing.
+/// Plain number-order extraction misses tools, destinations under `{app}`
+/// and commands Setup runs after unpacking.
 pub fn needed(steps: &[Step]) -> bool {
     let mut unpacked = false;
     steps.iter().any(|s| match s {
         Step::Extract { tools: true, .. } => true,
-        Step::Extract { .. } => {
+        Step::Extract { dest, .. } => {
             unpacked = true;
-            false
+            !dest.as_os_str().is_empty()
         }
         Step::Run { .. } => unpacked,
         _ => false,
@@ -420,6 +434,7 @@ mod tests {
             Step::Extract {
                 data: "fg-07.bin".into(),
                 tools: true,
+                dest: PathBuf::new(),
                 sub: String::new(),
                 component: None,
             }
@@ -429,6 +444,7 @@ mod tests {
             Step::Extract {
                 data: "fg-08.bin".into(),
                 tools: true,
+                dest: PathBuf::new(),
                 sub: "work".into(),
                 component: None,
             }
@@ -457,9 +473,35 @@ mod tests {
     }
 
     #[test]
+    fn unpacking_into_an_app_subfolder_needs_the_script() {
+        for (to, expected) in [
+            (r"{app}\game\", "game"),
+            (r"(app)\game", "game"),
+            (r"{app}\Game Files\bin", r"Game Files\bin"),
+        ] {
+            let s = steps(&[extract(r"{src}\Fg-01.bin", to, "")]).unwrap();
+            assert!(needed(&s));
+            assert!(
+                matches!(&s[0], Step::Extract { tools: false, dest, .. } if dest == Path::new(expected))
+            );
+        }
+    }
+
+    #[test]
     fn refusals() {
         assert!(steps(&[extract(r"{src}\..\x.bin", r"{app}\", "")]).is_err());
-        assert!(steps(&[extract(r"{src}\a.bin", r"{app}\sub\", "")]).is_err());
+        assert!(steps(&[extract(r"{src}\a.bin", r"{app}\game", "only")]).is_err());
+        for to in [
+            r"{app}\..\x",
+            r"{app}\C:\x",
+            r"{app}\NUL",
+            r"{app}\{tmp}",
+            r"{app}\\server\share",
+            r"{tmp}\sub",
+            r"{src}\game",
+        ] {
+            assert!(steps(&[extract(r"{src}\a.bin", to, "")]).is_err(), "{to}");
+        }
         assert!(steps(&[call("ISPrecompExtract", &[])]).is_err());
         assert!(steps(&[call("Exec2", &[r"{app}\x.exe", "", ""])]).is_err());
         let mut c = call("ISExec", &["", "", "", "{cmd}", "", "", "", ""]);
@@ -611,6 +653,7 @@ mod tests {
         let app = || Step::Extract {
             data: "a.bin".into(),
             tools: false,
+            dest: PathBuf::new(),
             sub: String::new(),
             component: None,
         };
