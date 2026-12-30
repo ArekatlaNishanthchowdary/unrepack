@@ -13,6 +13,7 @@ mod ifps;
 mod inno;
 mod recipe;
 mod resume;
+mod setup;
 mod tornado;
 mod update;
 mod win;
@@ -52,6 +53,7 @@ installer would, name the data files you want. When two of them hold the same
 file, the one named later wins, as with the installer.
 
 Options:
+  --setup <name>    choose a setup*.exe decoder source when Setup.exe is absent
   --decoders <dir>  folder with the repack's cls-*.dll, cls-*_x64.exe and cls.ini. Default:
                     those files next to the data files, else read out of the Setup.exe there
   --host <exe>      the 32-bit CLS host (default: unrepack-clshost.exe next to unrepack)
@@ -87,6 +89,7 @@ struct Args {
     cmd: String,
     inputs: Vec<PathBuf>,
     out: Option<PathBuf>,
+    setup: Option<PathBuf>,
     decoders: Option<PathBuf>,
     host: Option<PathBuf>,
     work: Option<PathBuf>,
@@ -109,6 +112,7 @@ fn parse() -> Result<Args> {
         cmd,
         inputs: vec![],
         out: None,
+        setup: None,
         decoders: None,
         host: None,
         work: None,
@@ -129,6 +133,7 @@ fn parse() -> Result<Args> {
         };
         match arg.to_string_lossy().as_ref() {
             "-o" | "--output" => a.out = Some(value("-o")?),
+            "--setup" => a.setup = Some(value("--setup")?),
             "--decoders" => a.decoders = Some(value("--decoders")?),
             "--host" => a.host = Some(value("--host")?),
             "--work" => a.work = Some(value("--work")?),
@@ -488,6 +493,22 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn decoder_setup(dir: &Path, choice: Option<&Path>) -> Result<Option<PathBuf>> {
+    let files = setup::candidates(dir);
+    if let Some(name) = choice {
+        return files
+            .into_iter()
+            .find(|p| p.file_name() == Some(name.as_os_str()))
+            .map(Some)
+            .context("choose a detected installer filename with --setup");
+    }
+    ensure!(
+        files.len() <= 1,
+        "multiple installers found, choose one with --setup <filename>"
+    );
+    Ok(files.into_iter().next())
+}
+
 /// A folder of decoders read out of Setup.exe, removed when the run ends.
 /// ponytail: a killed run leaves it in %TEMP%; sweep old ones if that piles up.
 struct Carved(PathBuf, std::cell::Cell<bool>);
@@ -514,8 +535,8 @@ type Found = (std::result::Result<PathBuf, String>, Option<Carved>);
 /// `--decoders`, else decoders next to the data files, else the ones inside
 /// the Setup.exe there. Without any, the reason goes along: methods that need
 /// them are refused later, with it.
-fn find_decoders(given: Option<&Path>, first: &Path) -> Result<Found> {
-    const HOW: &str = "keep its Setup.exe next to the data files, or pass --decoders <folder>";
+fn find_decoders(given: Option<&Path>, choice: Option<&Path>, first: &Path) -> Result<Found> {
+    const HOW: &str = "keep its setup*.exe next to the data files, or pass --decoders <folder>";
     if let Some(d) = given {
         return Ok((Ok(std::path::absolute(d)?), None));
     }
@@ -526,7 +547,7 @@ fn find_decoders(given: Option<&Path>, first: &Path) -> Result<Found> {
     if has_decoders(dir) {
         return Ok((Ok(dir.to_path_buf()), None));
     }
-    let Some(setup) = setup_in(dir) else {
+    let Some(setup) = decoder_setup(dir, choice)? else {
         return Ok((Err(HOW.into()), None));
     };
     let tmp = std::env::temp_dir().join(format!("unrepack-decoders-{}", std::process::id()));
@@ -1200,7 +1221,7 @@ fn extract_cmd(a: Args) -> Result<()> {
     let (dir, carved) = if zips {
         (Err("ZIPs need no decoders".into()), None)
     } else {
-        find_decoders(a.decoders.as_deref(), &files[0])?
+        find_decoders(a.decoders.as_deref(), a.setup.as_deref(), &files[0])?
     };
     let mut dec = Decoders {
         dir,
@@ -1786,6 +1807,24 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn named_decoder_setup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        fs::write(d.join("setup-helper.exe"), b"unrelated").unwrap();
+        fs::write(d.join("other.exe"), setup::ID).unwrap();
+        assert!(decoder_setup(d, None).unwrap().is_none());
+        let name = Path::new("SeTup-multi10.EXE");
+        fs::write(d.join(name), setup::ID).unwrap();
+        assert_eq!(decoder_setup(d, None).unwrap(), Some(d.join(name)));
+        fs::write(d.join("setup2.exe"), setup::ID).unwrap();
+        assert!(decoder_setup(d, None).is_err());
+        assert!(decoder_setup(d, Some(Path::new("../setup2.exe"))).is_err());
+        assert_eq!(decoder_setup(d, Some(name)).unwrap(), Some(d.join(name)));
+        fs::write(d.join("Setup.exe"), b"original").unwrap();
+        assert_eq!(decoder_setup(d, None).unwrap(), Some(d.join("Setup.exe")));
+    }
+
     use super::*;
 
     #[test]
