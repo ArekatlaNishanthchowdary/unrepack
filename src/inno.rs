@@ -14,7 +14,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 
-const ID: &[u8] = b"Inno Setup Setup Data (5.5.0) (u)";
+use crate::setup::ID;
 const REC: usize = 74;
 const CHUNK: &[u8] = b"zlb\x1a";
 const CALL_FILTER: u16 = 0x10;

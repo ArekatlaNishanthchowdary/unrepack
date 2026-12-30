@@ -5,6 +5,9 @@
 
 #![windows_subsystem = "windows"]
 
+#[path = "../setup.rs"]
+mod setup;
+
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -480,6 +483,8 @@ struct App {
     /// The repack's data files, read for the folder in `parts_for`.
     parts: Vec<Part>,
     parts_for: String,
+    installers: Vec<PathBuf>,
+    installer: Option<String>,
     out: String,
     decoders: String,
     mode: Mode,
@@ -519,6 +524,8 @@ impl App {
             repack: String::new(),
             parts: Vec::new(),
             parts_for: String::new(),
+            installers: Vec::new(),
+            installer: None,
             out: String::new(),
             decoders: String::new(),
             mode: Mode::Keep,
@@ -633,6 +640,8 @@ impl App {
             return;
         }
         self.parts_for = dir.clone();
+        self.installer = None;
+        self.installers = setup::candidates(Path::new(&dir));
         self.parts.clear();
         if !Path::new(&dir).is_dir() {
             return;
@@ -695,13 +704,18 @@ impl App {
             return;
         }
         self.refresh_parts();
-        let args = cli_args(
+        let mut args = cli_args(
             &inputs(self.repack.trim(), &self.parts),
             self.out.trim(),
             self.decoders.trim(),
             self.mode,
             check,
         );
+        if self.decoders.trim().is_empty()
+            && let Some(name) = &self.installer
+        {
+            args.extend(["--setup".into(), name.clone()]);
+        }
         self.log.clear();
         self.progress = None;
         self.outcome = None;
@@ -1017,7 +1031,7 @@ impl App {
                 ui.label(
                     RichText::new(
                         "Leave Decoders empty: unrepack reads the repack's decoders (cls-*.dll, cls.ini, arc.ini) out of \
-                         its Setup.exe without running it. Fill it in only to use a folder of decoders instead.",
+                         its setup*.exe without running it. Fill it in only to use a folder of decoders instead.",
                     )
                     .small()
                     .weak(),
@@ -1025,6 +1039,16 @@ impl App {
             });
 
             self.refresh_parts();
+            if self.installers.len() > 1 && self.decoders.trim().is_empty() {
+                egui::ComboBox::from_label("Decoder installer")
+                    .selected_text(self.installer.as_deref().unwrap_or("Choose installer"))
+                    .show_ui(ui, |ui| {
+                        for file in &self.installers {
+                            let name = file.file_name().unwrap().to_string_lossy();
+                            ui.selectable_value(&mut self.installer, Some(name.to_string()),name.as_ref());
+                        }
+                    });
+            }
             self.parts_card(ui);
 
             card(ui, "While unpacking", |ui| {

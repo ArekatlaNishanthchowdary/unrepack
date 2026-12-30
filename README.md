@@ -127,6 +127,7 @@ The repack's own decoders are needed too: `cls-*.dll` plug-ins, their `cls-*_x64
 | Option | Effect |
 |---|---|
 | `-o, --output <dir>` | Output folder |
+| `--setup <name>` | Without `Setup.exe`, a single Inno Setup 5.5 Unicode `setup*.exe` (such as `setup-multi10.exe`) supplies decoders automatically. For multiple matches choose the filename here or in the GUI. This fallback only supplies decoders. |
 | `--decoders <dir>` | Folder with the repack's decoders, instead of reading them out of `Setup.exe` (see above) |
 | `--host <exe>` | The 32-bit CLS host. Default: `unrepack-clshost.exe` next to `unrepack.exe` |
 | `--work <dir>` | Where decoders run and keep their temp files. Default: `<output>\.unrepack-work` |
