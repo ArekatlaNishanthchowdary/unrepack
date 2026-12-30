@@ -59,10 +59,14 @@ fn helper(name: &str) -> bool {
 
 /// `{app}` filled in, or None if another constant is left.
 fn expand(s: &str, out: &Path) -> Option<String> {
-    let s = s
-        .replace("{app}", &out.display().to_string())
-        .replace(|c: char| c.is_control(), " ");
-    (!s.contains('{')).then_some(s)
+    // Only Setup's text contains constants. The install path may have literal braces.
+    if s.split("{app}").any(|part| part.contains('{')) {
+        return None;
+    }
+    Some(
+        s.replace("{app}", &out.display().to_string())
+            .replace(|c: char| c.is_control(), " "),
+    )
 }
 
 /// The first usable icon: desktop ones first, then the others in Setup's
@@ -184,7 +188,7 @@ mod tests {
     #[test]
     fn icons_are_filtered_and_preferred() {
         let d = tempfile::tempdir().unwrap();
-        let o = d.path();
+        let o = &d.path().join("Game {2026}");
         put(o, "steam/PBZ.exe", 1);
         put(o, "platform/steam/PBZ.exe", 2);
         put(o, "unins000.exe", 1);
