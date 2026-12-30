@@ -694,6 +694,17 @@ fn open_data(p: &Path) -> Result<freearc::Archive> {
     }
 }
 
+/// Resume, conflict checks and extraction must all see the same paths.
+fn place_entries(arc: &mut freearc::Archive, dest: &Path) {
+    if !dest.as_os_str().is_empty() {
+        for b in &mut arc.blocks {
+            for e in &mut b.entries {
+                e.path = dest.join(&e.path);
+            }
+        }
+    }
+}
+
 /// What a data file is to the installer, judged by its name.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -1061,7 +1072,7 @@ fn extract_cmd(a: Args) -> Result<()> {
     // The MD5 lists Setup puts in the game folder, for the finished check.
     let mut lists: Vec<String> = Vec::new();
     let files = match &steps {
-        None => files,
+        None => files.iter().map(|f| (f, Path::new(""))).collect(),
         Some(steps) => {
             // Setup's order, which isn't the number order: Cyberpunk's goes
             // fg-07, 05, 04, 03, 08, 02, 01, the languages, then fg-06.
@@ -1070,6 +1081,7 @@ fn extract_cmd(a: Args) -> Result<()> {
                 let recipe::Step::Extract {
                     data,
                     tools: t,
+                    dest,
                     sub,
                     ..
                 } = s
@@ -1083,7 +1095,11 @@ fn extract_cmd(a: Args) -> Result<()> {
                     })?;
                     tools.push((path, sub.clone(), arc));
                 } else if let Some(f) = files.iter().find(|f| lname(f) == data.to_lowercase()) {
-                    app.push(f.clone());
+                    ensure!(
+                        !app.iter().any(|(p, _)| *p == f),
+                        "Setup.exe unpacks {data} more than once, which unrepack can't follow"
+                    );
+                    app.push((f, dest.as_path()));
                 } else {
                     // A language or extra left out is a choice; the game isn't.
                     ensure!(
@@ -1095,7 +1111,7 @@ fn extract_cmd(a: Args) -> Result<()> {
             }
             for f in &files {
                 let n = lname(f);
-                if !app.contains(f) && !tools.iter().any(|(t, ..)| lname(t) == n) {
+                if !app.iter().any(|(p, _)| *p == f) && !tools.iter().any(|(t, ..)| lname(t) == n) {
                     note!("skipping {n}: Setup.exe doesn't unpack it");
                 }
             }
@@ -1116,7 +1132,7 @@ fn extract_cmd(a: Args) -> Result<()> {
         }
     };
     let mut jobs = Vec::new();
-    for (i, f) in files.iter().enumerate() {
+    for (i, (f, dest)) in files.into_iter().enumerate() {
         match &prior {
             Some(j) if j.complete(i) && !f.exists() => {
                 // Extracted, then deleted: nothing left to read.
@@ -1145,7 +1161,9 @@ fn extract_cmd(a: Args) -> Result<()> {
                 extract::marker(f).display()
             ),
         }
-        let arc = open_data(f).with_context(|| format!("reading the index of {}", f.display()))?;
+        let mut arc =
+            open_data(f).with_context(|| format!("reading the index of {}", f.display()))?;
+        place_entries(&mut arc, dest);
         if let Some(j) = &prior {
             let d = &j.header.data[i];
             ensure!(
@@ -1200,7 +1218,7 @@ fn extract_cmd(a: Args) -> Result<()> {
     let (dir, carved) = if zips {
         (Err("ZIPs need no decoders".into()), None)
     } else {
-        find_decoders(a.decoders.as_deref(), &files[0])?
+        find_decoders(a.decoders.as_deref(), &jobs[0].0)?
     };
     let mut dec = Decoders {
         dir,
@@ -1212,10 +1230,20 @@ fn extract_cmd(a: Args) -> Result<()> {
     // tools are unpacked into it and its decoder settings changed there.
     let mut places = None;
     if let Some(steps) = &steps {
-        let tmp = carved.as_ref().map(|c| c.0.clone()).context(
-            "this repack's Setup.exe unpacks its own tools, so unrepack reads the decoders out of it; \
-             drop --decoders and keep Setup.exe next to the data files",
-        )?;
+        let tmp = match &carved {
+            Some(c) => c.0.clone(),
+            // A script that only unpacks into {app} never uses {tmp}.
+            None if steps
+                .iter()
+                .all(|s| matches!(s, recipe::Step::Extract { tools: false, .. })) =>
+            {
+                dec.work.clone()
+            }
+            None => bail!(
+                "this repack's Setup.exe unpacks its own tools, so unrepack reads the decoders out of it; \
+                 drop --decoders and keep Setup.exe next to the data files"
+            ),
+        };
         for (f, sub, arc) in &tools {
             for b in &arc.blocks {
                 dec.check(b).with_context(|| format!("{}", f.display()))?;
@@ -1912,6 +1940,19 @@ mod tests {
                 crc: freearc::Crc::Ieee,
             }],
         }
+    }
+
+    #[test]
+    fn resume_looks_in_setups_subfolder() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path();
+        let mut a = arc(0, 0);
+        place_entries(&mut a, Path::new("game"));
+        fs::write(out.join("a"), b"").unwrap();
+        assert!(!extract::on_disk(out, &a.blocks[0]).unwrap());
+        fs::create_dir(out.join("game")).unwrap();
+        fs::write(out.join("game/a"), b"").unwrap();
+        assert!(extract::on_disk(out, &a.blocks[0]).unwrap());
     }
 
     #[test]
